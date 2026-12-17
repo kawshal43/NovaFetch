@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "paths": {
+      "@novafetch/shared": ["../../packages/shared/src/index.ts"],
+      "@novafetch/database": ["../../packages/database/src/index.ts"],
+      "@novafetch/media-core": ["../../packages/media-core/src/index.ts"],
+      "@novafetch/media-core/compatibility": ["../../packages/media-core/src/compatibility.ts"],
+      "@novafetch/media-core/presets": ["../../packages/media-core/src/presets.ts"],
+      "@novafetch/download-core": ["../../packages/download-core/src/index.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
+}

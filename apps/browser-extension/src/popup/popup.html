@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NovaFetch Companion</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="nf-popup">
+      <header class="nf-header">
+        <div class="nf-brand">
+          <img src="icons/icon-32.png" alt="NovaFetch" width="24" height="24" />
+          <div>
+            <div class="nf-title">NovaFetch</div>
+            <div class="nf-subtitle" id="current-site">Loading site...</div>
+          </div>
+        </div>
+        <div class="nf-status-pill" id="desktop-status">Checking...</div>
+      </header>
+
+      <div class="nf-toolbar">
+        <button id="btn-open-desktop" class="nf-btn nf-btn-secondary">Open App</button>
+        <button id="btn-rescan" class="nf-btn nf-btn-secondary">Rescan</button>
+        <button id="btn-download-all" class="nf-btn nf-btn-primary" disabled>Download All</button>
+      </div>
+
+      <div id="permission-banner" class="nf-banner nf-hidden">
+        <span>Grant optional site permission to detect streaming &amp; network media on this site.</span>
+        <button id="btn-grant-site" class="nf-btn nf-btn-primary nf-btn-xs">Allow Site</button>
+      </div>
+
+      <div id="policy-banner" class="nf-banner nf-banner-warn nf-hidden">
+        YouTube downloading is disabled in the Chrome Web Store extension build.
+      </div>
+
+      <main class="nf-body">
+        <section class="nf-section">
+          <div class="nf-section-title">Detected Videos &amp; Streams (<span id="count-video">0</span>)</div>
+          <div id="list-video" class="nf-list"></div>
+        </section>
+
+        <section class="nf-section">
+          <div class="nf-section-title">Detected Audio (<span id="count-audio">0</span>)</div>
+          <div id="list-audio" class="nf-list"></div>
+        </section>
+
+        <section class="nf-section">
+          <div class="nf-section-title">Downloadable Files (<span id="count-file">0</span>)</div>
+          <div id="list-file" class="nf-list"></div>
+        </section>
+      </main>
+
+      <footer class="nf-footer">
+        <label class="nf-toggle">
+          <input type="checkbox" id="chk-floating" />
+          <span>Floating button</span>
+        </label>
+        <label class="nf-toggle">
+          <input type="checkbox" id="chk-handover" />
+          <span>Browser handover</span>
+        </label>
+        <button id="btn-exclude-site" class="nf-link-btn">Exclude site</button>
+      </footer>
+    </div>
+    <script src="popup.js" type="module"></script>
+  </body>
+</html>

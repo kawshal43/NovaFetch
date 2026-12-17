@@ -1,0 +1,311 @@
+mod protocol;
+
+use protocol::{
+    extract_valid_extension_id, is_origin_allowed, read_native_frame, validate_request,
+    write_native_frame, FrameError, NativeRequest, NativeResponse, PipeEnvelope,
+};
+use serde::Deserialize;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const HOST_VERSION: &str = "novafetch-native-host 1.0.0";
+
+#[derive(Debug, Deserialize)]
+struct HostManifest {
+    #[serde(default)]
+    allowed_origins: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeIpcDescriptor {
+    pipe_name: String,
+    token: String,
+    #[serde(default)]
+    desktop_exe_path: Option<String>,
+    #[serde(default)]
+    desktop_args: Option<Vec<String>>,
+}
+
+fn log_stderr(msg: &str) {
+    let _ = writeln!(io::stderr(), "[NovaFetch NativeHost] {}", msg);
+}
+
+fn resolve_runtime_ipc_path() -> PathBuf {
+    if let Ok(custom) = env::var("NOVAFETCH_IPC_DESCRIPTOR") {
+        return PathBuf::from(custom);
+    }
+    let local_app_data = env::var("LOCALAPPDATA")
+        .or_else(|_| env::var("USERPROFILE").map(|u| format!("{}\\AppData\\Local", u)))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(local_app_data)
+        .join("NovaFetch")
+        .join("runtime")
+        .join("ipc.json")
+}
+
+fn load_allowed_origins() -> Vec<String> {
+    if let Ok(env_origins) = env::var("NOVAFETCH_ALLOWED_ORIGINS") {
+        let parsed: Vec<String> = env_origins
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    if let Ok(exe_path) = env::current_exe() {
+        if let Some(dir) = exe_path.parent() {
+            let manifest_path = dir.join("com.novafetch.native_host.json");
+            if let Ok(content) = fs::read_to_string(&manifest_path) {
+                if let Ok(manifest) = serde_json::from_str::<HostManifest>(&content) {
+                    return manifest.allowed_origins;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn is_safe_desktop_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let file_name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n.to_ascii_lowercase(),
+        None => return false,
+    };
+    file_name == "novafetch.exe" || file_name == "electron.exe"
+}
+
+fn try_launch_desktop(desc: &RuntimeIpcDescriptor) -> bool {
+    let exe_str = match &desc.desktop_exe_path {
+        Some(p) if !p.trim().is_empty() => p.trim(),
+        _ => return false,
+    };
+    let exe_path = Path::new(exe_str);
+    if !is_safe_desktop_executable(exe_path) {
+        log_stderr("Refusing to launch untrusted desktop executable path");
+        return false;
+    }
+    let mut cmd = Command::new(exe_path);
+    if let Some(args) = &desc.desktop_args {
+        cmd.args(args);
+    }
+    match cmd.spawn() {
+        Ok(_) => {
+            log_stderr("Launched NovaFetch desktop application");
+            true
+        }
+        Err(e) => {
+            log_stderr(&format!("Failed to launch NovaFetch desktop: {}", e));
+            false
+        }
+    }
+}
+
+fn send_to_named_pipe(pipe_name: &str, envelope: &PipeEnvelope) -> Result<NativeResponse, String> {
+    let mut pipe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe_name)
+        .map_err(|e| format!("PIPE_UNAVAILABLE: {}", e))?;
+
+    let mut line = serde_json::to_string(envelope).map_err(|e| format!("SERIALIZE_ERROR: {}", e))?;
+    line.push('\n');
+    pipe.write_all(line.as_bytes())
+        .map_err(|e| format!("PIPE_WRITE_ERROR: {}", e))?;
+    pipe.flush().map_err(|e| format!("PIPE_FLUSH_ERROR: {}", e))?;
+
+    let mut reader = BufReader::new(pipe);
+    let mut resp_line = String::new();
+    reader
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("PIPE_READ_ERROR: {}", e))?;
+
+    if resp_line.trim().is_empty() {
+        return Err("EMPTY_PIPE_RESPONSE".to_string());
+    }
+    serde_json::from_str::<NativeResponse>(resp_line.trim())
+        .map_err(|e| format!("INVALID_PIPE_RESPONSE: {}", e))
+}
+
+fn forward_request(req: NativeRequest, origin_ext_id: &str) -> NativeResponse {
+    let req_id = req.request_id.clone();
+    let ipc_path = resolve_runtime_ipc_path();
+    let desc_content = match fs::read_to_string(&ipc_path) {
+        Ok(c) => c,
+        Err(_) => {
+            return NativeResponse::err(
+                req_id,
+                "DESKTOP_NOT_INITIALIZED",
+                "NovaFetch desktop application has not initialized its local IPC runtime yet. Please open NovaFetch.",
+            );
+        }
+    };
+
+    let desc: RuntimeIpcDescriptor = match serde_json::from_str(&desc_content) {
+        Ok(d) => d,
+        Err(e) => {
+            return NativeResponse::err(
+                req_id,
+                "INVALID_IPC_DESCRIPTOR",
+                format!("Invalid local IPC descriptor: {}", e),
+            );
+        }
+    };
+
+    if !desc.pipe_name.starts_with(r"\\.\pipe\novafetch-ipc-") {
+        return NativeResponse::err(
+            req_id,
+            "UNSAFE_PIPE_NAME",
+            "Refusing connection to unrecognized Windows named pipe",
+        );
+    }
+
+    let envelope = PipeEnvelope {
+        auth_token: desc.token.clone(),
+        origin_extension_id: origin_ext_id.to_string(),
+        request: req.clone(),
+    };
+
+    match send_to_named_pipe(&desc.pipe_name, &envelope) {
+        Ok(resp) => return resp,
+        Err(err_msg) => {
+            let should_auto_launch = matches!(
+                req.command.as_str(),
+                "open_app" | "analyze_url" | "enqueue_download" | "enqueue_batch"
+            );
+            if !should_auto_launch {
+                return NativeResponse::err(
+                    req_id,
+                    "DESKTOP_OFFLINE",
+                    format!("NovaFetch desktop is not currently running ({})", err_msg),
+                );
+            }
+        }
+    }
+
+    // Attempt safe desktop auto-launch and wait up to 8 seconds for IPC pipe readiness
+    if !try_launch_desktop(&desc) {
+        return NativeResponse::err(
+            req_id,
+            "DESKTOP_LAUNCH_FAILED",
+            "NovaFetch desktop is not running and could not be launched automatically.",
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(250));
+        if let Ok(fresh_text) = fs::read_to_string(&ipc_path) {
+            if let Ok(fresh_desc) = serde_json::from_str::<RuntimeIpcDescriptor>(&fresh_text) {
+                if fresh_desc.pipe_name.starts_with(r"\\.\pipe\novafetch-ipc-") {
+                    let retry_env = PipeEnvelope {
+                        auth_token: fresh_desc.token,
+                        origin_extension_id: origin_ext_id.to_string(),
+                        request: req.clone(),
+                    };
+                    if let Ok(resp) = send_to_named_pipe(&fresh_desc.pipe_name, &retry_env) {
+                        return resp;
+                    }
+                }
+            }
+        }
+    }
+
+    NativeResponse::err(
+        req_id,
+        "DESKTOP_TIMEOUT",
+        "Timed out waiting for NovaFetch desktop application to accept connection.",
+    )
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{}", HOST_VERSION);
+        return;
+    }
+
+    // Chrome passes the calling extension origin as argv[1] on Windows
+    let caller_origin = args.get(1).cloned().unwrap_or_default();
+    let allowed_origins = load_allowed_origins();
+    let origin_authorized = !allowed_origins.is_empty() && is_origin_allowed(&caller_origin, &allowed_origins);
+    let verified_ext_id = extract_valid_extension_id(&caller_origin).unwrap_or_default();
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+
+    loop {
+        match read_native_frame(&mut reader) {
+            Ok(raw_json) => {
+                let fallback_id = raw_json
+                    .get("requestId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+
+                if !origin_authorized {
+                    log_stderr(&format!("Rejected unauthorized calling origin: '{}'", caller_origin));
+                    let resp = NativeResponse::err(
+                        fallback_id,
+                        "UNAUTHORIZED_ORIGIN",
+                        "Calling browser extension origin is not in the NovaFetch allowlist.",
+                    );
+                    if write_native_frame(&mut writer, &resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                let response = match validate_request(raw_json) {
+                    Ok(req) => forward_request(req, &verified_ext_id),
+                    Err(validation_err) => validation_err,
+                };
+
+                if let Err(e) = write_native_frame(&mut writer, &response) {
+                    log_stderr(&format!("Failed writing stdout frame: {}", e));
+                    break;
+                }
+            }
+            Err(FrameError::Eof) => break,
+            Err(FrameError::EmptyMessage) => {
+                let _ = write_native_frame(
+                    &mut writer,
+                    &NativeResponse::err("unknown".to_string(), "EMPTY_MESSAGE", "Empty message frame rejected"),
+                );
+            }
+            Err(FrameError::TooLarge(sz)) => {
+                let _ = write_native_frame(
+                    &mut writer,
+                    &NativeResponse::err(
+                        "unknown".to_string(),
+                        "MESSAGE_TOO_LARGE",
+                        format!("Message size {} exceeds 1 MiB limit", sz),
+                    ),
+                );
+                break;
+            }
+            Err(FrameError::InvalidJson(msg)) => {
+                let _ = write_native_frame(
+                    &mut writer,
+                    &NativeResponse::err("unknown".to_string(), "INVALID_JSON", msg),
+                );
+            }
+            Err(FrameError::Io(e)) => {
+                log_stderr(&format!("stdin I/O error: {}", e));
+                break;
+            }
+        }
+    }
+}

@@ -1,0 +1,37 @@
+# Dependencies & build caches
+node_modules/
+.cache/
+*.tsbuildinfo
+
+# Build outputs
+dist/
+out/
+build/
+apps/native-host/target/
+apps/desktop/dist-electron/
+apps/desktop/release-out/
+apps/browser-extension/dist/
+
+# Logs & runtime data
+*.log
+npm-debug.log*
+.runtime-test/
+tests/fixtures/generated/
+tests/.tmp/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Bundled downloaded binaries (fetched via scripts/fetch-engines.mjs; manifest & licenses ARE tracked)
+resources/engines/win-x64/*.exe
+resources/engines/win-x64/*.dll
+
+# Keep release reports/docs/screenshots/checksums tracked; ignore huge binary installers in git if desired
+release/*.exe
+release/*.zip
+release/*.blockmap
+release/chrome-extension-unpacked/
+!release/.gitkeep

@@ -1,0 +1,14 @@
+{
+  "name": "@novafetch/browser-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build-extension.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@novafetch/shared": "*",
+    "zod": "4.6.7"
+  }
+}

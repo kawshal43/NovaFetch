@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="nf-bg" x1="256" y1="32" x2="256" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1746B8"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="448" height="448" rx="92" fill="url(#nf-bg)"/>
+  <rect x="36" y="36" width="440" height="440" rx="88" stroke="white" stroke-opacity="0.16" stroke-width="6"/>
+  <path d="M256 122V304M164 226L256 315L348 226" stroke="white" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="144" y="364" width="224" height="38" rx="19" fill="white"/>
+</svg>

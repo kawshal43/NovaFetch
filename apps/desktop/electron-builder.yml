@@ -1,0 +1,56 @@
+appId: com.novafetch.desktop
+productName: NovaFetch
+copyright: Copyright © 2026 NovaFetch Project
+asar: true
+directories:
+  output: release-out
+  buildResources: build
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+  - "!src/**"
+  - "!scripts/**"
+  - "!**/*.map"
+extraResources:
+  - from: ../../resources/engines/win-x64
+    to: engines/win-x64
+    filter:
+      - "**/*"
+  - from: ../../resources/icons
+    to: icons
+    filter:
+      - "**/*"
+  - from: ../../resources/licenses
+    to: licenses
+    filter:
+      - "**/*"
+  - from: ../../resources/extension-id.txt
+    to: extension-id.txt
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: ../../resources/icons/icon.ico
+  artifactName: "${productName}-${target}-${version}-${arch}.${ext}"
+  requestedExecutionLevel: asInvoker
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: NovaFetch
+  deleteAppDataOnUninstall: false
+  installerIcon: ../../resources/icons/icon.ico
+  uninstallerIcon: ../../resources/icons/icon.ico
+  include: build/installer.nsh
+  artifactName: "NovaFetch-Setup-${version}-${arch}.${ext}"
+portable:
+  artifactName: "NovaFetch-Portable-${version}-${arch}.${ext}"
+  splashImage: ""
