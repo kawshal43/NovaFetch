@@ -1,0 +1,70 @@
+{
+  "aria2": {
+    "binary": "aria2c.exe",
+    "version": "aria2 version 1.37.0",
+    "sha256": "be2099c214f63a3cb4954b09a0becd6e2e34660b886d4c898d260febfe9d70c2",
+    "archiveSha256": "67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288",
+    "downloadUrl": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip",
+    "sourceUrl": "https://github.com/aria2/aria2/releases/tag/release-1.37.0",
+    "license": "GPL-2.0-or-later WITH OpenSSL-exception",
+    "upstreamChecksumVerified": false,
+    "verifiedAt": "2026-12-17T21:06:07.206Z"
+  },
+  "yt-dlp": {
+    "binary": "yt-dlp.exe",
+    "version": "2026.12.12",
+    "releaseTag": "2026.12.12",
+    "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+    "downloadUrl": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe",
+    "sourceUrl": "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12",
+    "license": "Unlicense",
+    "upstreamChecksumVerified": true,
+    "verifiedAt": "2026-12-17T21:06:22.446Z"
+  },
+  "deno": {
+    "binary": "deno.exe",
+    "version": "deno 2.9.9 (stable, release, x86_64-pc-windows-msvc)",
+    "releaseTag": "v2.9.9",
+    "sha256": "0c4af03c7512cd49fb3133539a75d4df13359ea4dc60fbf0029c8303ec061b88",
+    "archiveSha256": "efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade",
+    "downloadUrl": "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip",
+    "sourceUrl": "https://github.com/denoland/deno/releases/tag/v2.9.9",
+    "license": "MIT",
+    "upstreamChecksumVerified": false,
+    "verifiedAt": "2026-12-17T21:06:49.055Z"
+  },
+  "ffmpeg": {
+    "binary": "ffmpeg.exe",
+    "version": "ffmpeg version n9.1-54-gc04ebf51dc-20261217 Copyright (c) 2000-2026 the FFmpeg developers",
+    "sha256": "2fe2e532556cdcabb2dc5754eed3021ccee0e30cefbf26b94db13dfd8553cd53",
+    "releaseTag": "latest",
+    "archiveName": "ffmpeg-n9.1-latest-win64-gpl-9.1.zip",
+    "archiveSha256": "8b130e9b95576d44f4002c21582c6d04017aa04acdf01cd0107d958baf1a11d2",
+    "downloadUrl": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-9.1.zip",
+    "sourceUrl": "https://github.com/BtbN/FFmpeg-Builds",
+    "upstreamSourceUrl": "https://ffmpeg.org/download.html",
+    "license": "GPL-3.0-or-later",
+    "upstreamChecksumVerified": true,
+    "verifiedAt": "2026-12-17T21:08:35.827Z"
+  },
+  "ffprobe": {
+    "binary": "ffprobe.exe",
+    "version": "ffprobe version n9.1-54-gc04ebf51dc-20261217 Copyright (c) 2007-2026 the FFmpeg developers",
+    "sha256": "df48b6d5ada08dc3734cb3c66d5bc205783a8883ee3cf6e6b9c0f595c562bbed",
+    "releaseTag": "latest",
+    "archiveName": "ffmpeg-n9.1-latest-win64-gpl-9.1.zip",
+    "archiveSha256": "8b130e9b95576d44f4002c21582c6d04017aa04acdf01cd0107d958baf1a11d2",
+    "downloadUrl": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-9.1.zip",
+    "sourceUrl": "https://github.com/BtbN/FFmpeg-Builds",
+    "upstreamSourceUrl": "https://ffmpeg.org/download.html",
+    "license": "GPL-3.0-or-later",
+    "upstreamChecksumVerified": true,
+    "verifiedAt": "2026-12-17T21:08:35.827Z"
+  },
+  "native-host": {
+    "binary": "novafetch-native-host.exe",
+    "version": "1.0.0",
+    "license": "MIT (Rust static CRT, crates: serde, serde_json)",
+    "sha256": "68a3c9e3a62669d493bab913cbe88234a6c7289d72024d5d13bed83f8908064b"
+  }
+}

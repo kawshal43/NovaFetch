@@ -16,6 +16,7 @@ apps/browser-extension/dist/
 *.log
 npm-debug.log*
 .runtime-test/
+test-results/
 tests/fixtures/generated/
 tests/.tmp/
 

@@ -27,6 +27,8 @@ extraResources:
       - "**/*"
   - from: ../../resources/extension-id.txt
     to: extension-id.txt
+  - from: ../../resources/register-native-host.ps1
+    to: register-native-host.ps1
 win:
   target:
     - target: nsis
@@ -41,7 +43,6 @@ win:
 nsis:
   oneClick: false
   perMachine: false
-  allowElevation: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
@@ -53,4 +54,3 @@ nsis:
   artifactName: "NovaFetch-Setup-${version}-${arch}.${ext}"
 portable:
   artifactName: "NovaFetch-Portable-${version}-${arch}.${ext}"
-  splashImage: ""
