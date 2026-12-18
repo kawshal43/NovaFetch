@@ -10,7 +10,7 @@ Write-Output "Packaging NovaFetch Windows x64 NSIS Installer and Portable build.
 Push-Location $DesktopDir
 try {
     $env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
-    & (Join-Path $RepoRoot "node_modules\.bin\electron-builder.cmd") --win --x64 --config electron-builder.yml
+    & (Join-Path $RepoRoot "node_modules\.bin\electron-builder.cmd") --win --x64 --publish never --config electron-builder.yml
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
