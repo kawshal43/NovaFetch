@@ -222,11 +222,12 @@ jobs:
           - On **macOS**, since this build is not Apple-notarized yet, right-click **NovaFetch.app → Open** on first launch (or allow it in **System Settings → Privacy & Security**).
           - Verify integrity with `SHA256SUMS.txt`.
           EOF
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist-artifacts/* --clobber
-            gh release edit "${TAG}" --title "NovaFetch ${TAG}" --notes-file release-notes.md --latest
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist-artifacts/* --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "NovaFetch ${TAG}" --notes-file release-notes.md --latest
           else
             gh release create "${TAG}" dist-artifacts/* \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "NovaFetch ${TAG}" \
               --notes-file release-notes.md \
               --latest
