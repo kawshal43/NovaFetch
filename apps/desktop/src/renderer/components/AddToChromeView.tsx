@@ -161,7 +161,8 @@ export const AddToChromeView: React.FC = () => {
                 </div>
                 <p className="text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
                   Capture videos with the floating <strong>NovaFetch MP4 ▾</strong> quality menu on YouTube, TikTok,
-                  Dailymotion, TED, Magnific, and more — and automatically catch all browser downloads in NovaFetch.
+                  Dailymotion, TED, Magnific, and more — or right-click any file link to download it externally with
+                  NovaFetch while keeping Chrome's built-in downloader intact.
                 </p>
               </div>
             </div>

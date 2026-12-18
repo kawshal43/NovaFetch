@@ -95,7 +95,7 @@ export function buildAdaptiveDefaultSettings(defaultDownloadDir?: string): AppSe
     browser: {
       mediaDetectionEnabled: true,
       floatingButtonEnabled: true,
-      downloadInterceptionEnabled: true,
+      downloadInterceptionEnabled: false,
       interceptionMinSizeBytes: 0,
       excludedSites: [],
     },
