@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { createServer } from 'vite';
@@ -19,12 +20,26 @@ await new Promise((resolve, reject) => {
 });
 
 const electronExe = path.join(repoRoot, 'node_modules', 'electron', 'dist', 'electron.exe');
+if (!fs.existsSync(electronExe)) {
+  console.log('Electron binary missing; running Electron installer...');
+  const installScript = path.join(repoRoot, 'node_modules', 'electron', 'install.js');
+  await new Promise((resolve, reject) => {
+    const inst = spawn(process.execPath, [installScript], {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        electron_config_cache: process.env.electron_config_cache || process.env.ELECTRON_CACHE || path.join(repoRoot, '.cache', 'electron'),
+      },
+    });
+    inst.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`electron install exited ${code}`))));
+  });
+}
+const electronEnv = { ...process.env, NOVAFETCH_DEV_URL: devUrl };
+delete electronEnv.ELECTRON_RUN_AS_NODE;
+
 const appProc = spawn(electronExe, [path.join(desktopDir, 'dist-electron', 'main.cjs')], {
   stdio: 'inherit',
-  env: {
-    ...process.env,
-    NOVAFETCH_DEV_URL: devUrl,
-  },
+  env: electronEnv,
 });
 
 appProc.on('exit', async (code) => {

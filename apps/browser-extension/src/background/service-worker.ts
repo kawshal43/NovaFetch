@@ -1,9 +1,11 @@
 import {
   classifyMediaUrl,
   deduplicateResources,
+  detectKnownVideoPage,
   extractFilenameFromUrl,
   isSiteExcluded,
   isYouTubeHost,
+  parseContentDispositionFilename,
   type DetectedResource,
 } from '../shared/media-detector.js';
 
@@ -11,8 +13,10 @@ declare const __NOVAFETCH_STORE_COMPLIANT__: boolean;
 
 const NATIVE_HOST_NAME = 'com.novafetch.native_host';
 const STORE_COMPLIANT = typeof __NOVAFETCH_STORE_COMPLIANT__ === 'boolean' ? __NOVAFETCH_STORE_COMPLIANT__ : true;
+const SETTINGS_VERSION = 2;
 
 interface ExtensionSettings {
+  settingsVersion?: number;
   mediaDetectionEnabled: boolean;
   floatingButtonEnabled: boolean;
   downloadInterceptionEnabled: boolean;
@@ -21,25 +25,81 @@ interface ExtensionSettings {
 }
 
 const DEFAULT_SETTINGS: ExtensionSettings = {
+  settingsVersion: SETTINGS_VERSION,
   mediaDetectionEnabled: true,
   floatingButtonEnabled: true,
-  downloadInterceptionEnabled: false,
-  interceptionMinSizeBytes: 1024 * 1024,
+  // Make NovaFetch the default browser downloader in full-access local build (0-byte threshold = ALL downloads!)
+  downloadInterceptionEnabled: !STORE_COMPLIANT,
+  interceptionMinSizeBytes: 0,
   excludedSites: [],
 };
 
-// Ephemeral per-tab detected media store (cleared automatically on tab close/navigation)
-const tabMedia = new Map<number, DetectedResource[]>();
 const handledDownloadIds = new Set<number>();
+
+function tabStorageKey(tabId: number): string {
+  return `nf_tab_media_${tabId}`;
+}
+
+async function getTabResources(tabId: number): Promise<DetectedResource[]> {
+  if (tabId < 0) return [];
+  try {
+    const key = tabStorageKey(tabId);
+    const data = await chrome.storage.session.get(key);
+    return (data[key] as DetectedResource[] | undefined) ?? [];
+  } catch {
+    return [];
+  }
+}
+
+async function setTabResources(tabId: number, items: DetectedResource[]): Promise<DetectedResource[]> {
+  if (tabId < 0) return [];
+  const merged = deduplicateResources(items).slice(0, 80);
+  try {
+    await chrome.storage.session.set({ [tabStorageKey(tabId)]: merged });
+  } catch {}
+  const count = merged.length;
+  try {
+    await chrome.action.setBadgeText({ tabId, text: count > 0 ? String(Math.min(99, count)) : '' });
+    await chrome.action.setBadgeBackgroundColor({ tabId, color: '#2563EB' });
+  } catch {}
+  return merged;
+}
+
+async function clearTabResources(tabId: number): Promise<void> {
+  if (tabId < 0) return;
+  try {
+    await chrome.storage.session.remove(tabStorageKey(tabId));
+    await chrome.action.setBadgeText({ tabId, text: '' });
+  } catch {}
+}
+
+async function recordTabResources(tabId: number, incoming: DetectedResource[]): Promise<DetectedResource[]> {
+  if (tabId < 0 || incoming.length === 0) return getTabResources(tabId);
+  const existing = await getTabResources(tabId);
+  return setTabResources(tabId, [...incoming, ...existing]);
+}
 
 async function getSettings(): Promise<ExtensionSettings> {
   const stored = await chrome.storage.local.get('nf_settings');
-  return { ...DEFAULT_SETTINGS, ...(stored.nf_settings as Partial<ExtensionSettings> | undefined) };
+  const raw = stored.nf_settings as Partial<ExtensionSettings> | undefined;
+  // Auto-upgrade legacy v1 settings in full-access build so default PC downloader interception is active immediately
+  if (!STORE_COMPLIANT && raw && (raw.settingsVersion ?? 1) < SETTINGS_VERSION) {
+    const migrated: ExtensionSettings = {
+      ...DEFAULT_SETTINGS,
+      ...raw,
+      settingsVersion: SETTINGS_VERSION,
+      downloadInterceptionEnabled: true,
+      interceptionMinSizeBytes: 0,
+    };
+    await chrome.storage.local.set({ nf_settings: migrated });
+    return migrated;
+  }
+  return { ...DEFAULT_SETTINGS, ...raw };
 }
 
 async function saveSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
   const cur = await getSettings();
-  const next = { ...cur, ...patch };
+  const next: ExtensionSettings = { ...cur, ...patch, settingsVersion: SETTINGS_VERSION };
   await chrome.storage.local.set({ nf_settings: next });
   return next;
 }
@@ -60,7 +120,7 @@ function sendNativeCommand(
   command: string,
   payload?: Record<string, unknown>,
   idempotencyKey?: string,
-  timeoutMs = 5500,
+  timeoutMs = 25000,
 ): Promise<NativeHostResponse> {
   const requestId = makeRequestId();
   const msg = {
@@ -125,17 +185,26 @@ function sendNativeCommand(
   });
 }
 
-function recordTabResource(tabId: number, res: DetectedResource): void {
-  if (tabId < 0) return;
-  const existing = tabMedia.get(tabId) ?? [];
-  const merged = deduplicateResources([res, ...existing]).slice(0, 80);
-  tabMedia.set(tabId, merged);
-  const count = merged.length;
-  void chrome.action.setBadgeText({ tabId, text: count > 0 ? String(Math.min(99, count)) : '' });
-  void chrome.action.setBadgeBackgroundColor({ tabId, color: '#2563EB' });
+async function injectIntoOpenTabs(): Promise<void> {
+  try {
+    const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
+    for (const tab of tabs) {
+      if (tab.id === undefined || tab.incognito || !tab.url) continue;
+      if (STORE_COMPLIANT && isYouTubeHost(tab.url)) continue;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id, allFrames: true },
+          files: ['content-script.js'],
+        });
+      } catch {}
+      const pageRes = detectKnownVideoPage(tab.url, tab.title, STORE_COMPLIANT);
+      if (pageRes) {
+        await recordTabResources(tab.id, [{ ...pageRes, tabId: tab.id }]);
+      }
+    }
+  } catch {}
 }
 
-// --- Context Menus ---
 function registerContextMenus(): void {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
@@ -145,28 +214,49 @@ function registerContextMenus(): void {
     });
     chrome.contextMenus.create({
       id: 'nf-download-media',
-      title: 'Download media with NovaFetch',
+      title: 'Download media with NovaFetch (MP4)',
       contexts: ['video', 'audio'],
     });
     chrome.contextMenus.create({
       id: 'nf-analyze-page',
-      title: 'Analyze this page with NovaFetch',
+      title: 'Download page video with NovaFetch (MP4)',
       contexts: ['page'],
     });
     chrome.contextMenus.create({
       id: 'nf-download-selection',
-      title: 'Download eligible selected links with NovaFetch',
+      title: 'Download selected links with NovaFetch',
       contexts: ['selection'],
     });
   });
 }
 
+async function flashTabBadge(tabId: number | undefined, text: string, color: string): Promise<void> {
+  if (tabId === undefined || tabId < 0) return;
+  try {
+    await chrome.action.setBadgeText({ tabId, text });
+    await chrome.action.setBadgeBackgroundColor({ tabId, color });
+    setTimeout(() => {
+      void (async () => {
+        const items = await getTabResources(tabId);
+        try {
+          await chrome.action.setBadgeText({ tabId, text: items.length > 0 ? String(Math.min(99, items.length)) : '' });
+          await chrome.action.setBadgeBackgroundColor({ tabId, color: '#2563EB' });
+        } catch {}
+      })();
+    }, 1800);
+  } catch {}
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   registerContextMenus();
+  void getSettings();
+  void injectIntoOpenTabs();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   registerContextMenus();
+  void getSettings();
+  void injectIntoOpenTabs();
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
@@ -175,53 +265,85 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
   if (info.menuItemId === 'nf-download-link' && info.linkUrl) {
     if (STORE_COMPLIANT && isYouTubeHost(info.linkUrl)) return;
-    await sendNativeCommand('enqueue_download', {
+    const res = await sendNativeCommand('open_download_dialog', {
       url: info.linkUrl,
-      engine: 'auto',
-      startImmediately: true,
+      filename: extractFilenameFromUrl(info.linkUrl),
       headers: { referer, userAgent },
     });
+    await flashTabBadge(tab?.id, res.ok ? '✓' : '!', res.ok ? '#16A34A' : '#DC2626');
   } else if (info.menuItemId === 'nf-download-media' && info.srcUrl) {
     if (STORE_COMPLIANT && isYouTubeHost(info.srcUrl)) return;
-    if (!/^https?:\/\//i.test(info.srcUrl)) return;
-    await sendNativeCommand('enqueue_download', {
-      url: info.srcUrl,
-      engine: 'auto',
-      startImmediately: true,
+    const targetUrl = /^https?:\/\//i.test(info.srcUrl) ? info.srcUrl : tab?.url;
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return;
+    const res = await sendNativeCommand('open_download_dialog', {
+      url: targetUrl,
+      filename: extractFilenameFromUrl(targetUrl, tab?.title, 'mp4'),
+      qualityLabel: 'MP4 Video',
       headers: { referer, userAgent },
     });
+    await flashTabBadge(tab?.id, res.ok ? '✓' : '!', res.ok ? '#16A34A' : '#DC2626');
   } else if (info.menuItemId === 'nf-analyze-page' && tab?.url) {
     if (STORE_COMPLIANT && isYouTubeHost(tab.url)) return;
-    await sendNativeCommand('open_app');
-    await sendNativeCommand('enqueue_download', {
-      url: tab.url,
-      engine: 'auto',
-      startImmediately: false,
+    const pageVideo = detectKnownVideoPage(tab.url, tab.title, STORE_COMPLIANT);
+    const res = await sendNativeCommand('open_download_dialog', {
+      url: pageVideo?.url ?? tab.url,
+      title: tab.title,
+      filename: pageVideo?.filename,
+      qualityLabel: 'Best MP4',
       headers: { referer, userAgent },
     });
+    await flashTabBadge(tab?.id, res.ok ? '✓' : '!', res.ok ? '#16A34A' : '#DC2626');
   } else if (info.menuItemId === 'nf-download-selection' && tab?.id !== undefined) {
     try {
       const resp = (await chrome.tabs.sendMessage(tab.id, { type: 'NF_GET_SELECTED_LINKS' })) as { urls?: string[] };
       const eligible = (resp?.urls ?? []).filter((u) => /^https?:\/\//i.test(u) && (!STORE_COMPLIANT || !isYouTubeHost(u)));
-      if (eligible.length > 0) {
-        await sendNativeCommand('enqueue_batch', {
-          items: eligible.map((url) => ({ url, engine: 'auto', startImmediately: true, headers: { referer, userAgent } })),
+      if (eligible.length === 1) {
+        const res = await sendNativeCommand('open_download_dialog', {
+          url: eligible[0],
+          filename: extractFilenameFromUrl(eligible[0]!),
+          headers: { referer, userAgent },
         });
+        await flashTabBadge(tab.id, res.ok ? '✓' : '!', res.ok ? '#16A34A' : '#DC2626');
+      } else if (eligible.length > 1) {
+        // Batch download -> ONLY ONE batch popup window!
+        const res = await sendNativeCommand('open_batch_dialog', {
+          items: eligible.map((url) => ({
+            url,
+            filename: extractFilenameFromUrl(url),
+            headers: { referer, userAgent },
+          })),
+        });
+        await flashTabBadge(tab.id, res.ok ? '✓' : '!', res.ok ? '#16A34A' : '#DC2626');
       }
-    } catch {
-      // Tab may not have content script injected
-    }
+    } catch {}
   }
 });
 
-// --- Permitted Network Observation (non-blocking MV3 webRequest) ---
+function parseTotalSizeFromHeaders(headers: chrome.webRequest.HttpHeader[] | undefined): number | undefined {
+  if (!headers) return undefined;
+  const rangeHeader = headers.find((h) => h.name.toLowerCase() === 'content-range')?.value;
+  if (rangeHeader) {
+    const match = rangeHeader.match(/\/(\d+)$/);
+    if (match?.[1]) {
+      const total = Number(match[1]);
+      if (Number.isFinite(total) && total > 0) return total;
+    }
+  }
+  const lenHeader = headers.find((h) => h.name.toLowerCase() === 'content-length')?.value;
+  if (lenHeader && /^\d+$/.test(lenHeader)) {
+    const total = Number(lenHeader);
+    if (Number.isFinite(total) && total > 0) return total;
+  }
+  return undefined;
+}
+
+// --- Network Observation (non-blocking MV3 webRequest) ---
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return undefined;
     void (async () => {
       try {
         const tab = await chrome.tabs.get(details.tabId);
-        // Privacy rule: do not monitor incognito browsing by default
         if (tab.incognito) return;
         const settings = await getSettings();
         if (!settings.mediaDetectionEnabled) return;
@@ -230,31 +352,37 @@ chrome.webRequest.onHeadersReceived.addListener(
         if (STORE_COMPLIANT && pageHost && isYouTubeHost(pageHost)) return;
 
         const mimeHeader = details.responseHeaders?.find((h) => h.name.toLowerCase() === 'content-type')?.value;
-        const lenHeader = details.responseHeaders?.find((h) => h.name.toLowerCase() === 'content-length')?.value;
-        const sizeBytes = lenHeader && /^\d+$/.test(lenHeader) ? Number(lenHeader) : undefined;
+        const dispHeader = details.responseHeaders?.find((h) => h.name.toLowerCase() === 'content-disposition')?.value;
+        const sizeBytes = parseTotalSizeFromHeaders(details.responseHeaders);
 
-        const classified = classifyMediaUrl(details.url, mimeHeader, STORE_COMPLIANT);
+        const defaultKind = details.type === 'media' ? 'video' : undefined;
+        const classified = classifyMediaUrl(details.url, mimeHeader, STORE_COMPLIANT, {
+          contentDisposition: dispHeader,
+          defaultKind,
+        });
         if (!classified.eligible || !classified.kind) return;
 
-        // Filter out tiny audio/video probes (< 15 KB) except playlists/manifests
         if (classified.kind !== 'stream' && sizeBytes !== undefined && sizeBytes < 15 * 1024) return;
 
-        recordTabResource(details.tabId, {
-          id: `net-${details.requestId}`,
-          url: details.url,
-          filename: extractFilenameFromUrl(details.url),
-          kind: classified.kind,
-          mimeType: mimeHeader?.split(';')[0]?.trim(),
-          sizeBytes,
-          source: 'network',
-          referer: tab.url,
-          tabId: details.tabId,
-          frameId: details.frameId,
-          detectedAt: Date.now(),
-        });
-      } catch {
-        // Ignore closed tabs or restricted origins
-      }
+        const dispName = parseContentDispositionFilename(dispHeader);
+        const defaultExt = classified.kind === 'video' ? 'mp4' : classified.kind === 'audio' ? 'mp3' : undefined;
+
+        await recordTabResources(details.tabId, [
+          {
+            id: `net-${details.requestId}`,
+            url: details.url,
+            filename: dispName || extractFilenameFromUrl(details.url, tab.title, defaultExt),
+            kind: classified.kind,
+            mimeType: mimeHeader?.split(';')[0]?.trim(),
+            sizeBytes,
+            source: 'network',
+            referer: tab.url,
+            tabId: details.tabId,
+            frameId: details.frameId,
+            detectedAt: Date.now(),
+          },
+        ]);
+      } catch {}
     })();
     return undefined;
   },
@@ -262,82 +390,157 @@ chrome.webRequest.onHeadersReceived.addListener(
   ['responseHeaders'],
 );
 
-// Clear temporary per-tab data when tab closes or navigates
 chrome.tabs.onRemoved.addListener((tabId) => {
-  tabMedia.delete(tabId);
+  void clearTabResources(tabId);
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status === 'loading' && changeInfo.url) {
-    tabMedia.delete(tabId);
-    void chrome.action.setBadgeText({ tabId, text: '' });
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url) {
+    void (async () => {
+      await clearTabResources(tabId);
+      const pageRes = detectKnownVideoPage(changeInfo.url!, tab.title, STORE_COMPLIANT);
+      if (pageRes) {
+        await recordTabResources(tabId, [{ ...pageRes, tabId }]);
+      }
+    })();
+  } else if (changeInfo.title && tab.url) {
+    const pageRes = detectKnownVideoPage(tab.url, changeInfo.title, STORE_COMPLIANT);
+    if (pageRes) {
+      void recordTabResources(tabId, [{ ...pageRes, tabId }]);
+    }
   }
 });
 
-// --- Opt-in Safe MV3 Browser Download Handover ---
+async function scanTabNow(tabId: number): Promise<DetectedResource[]> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    return getTabResources(tabId);
+  }
+
+  if (tab.incognito || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+    return getTabResources(tabId);
+  }
+
+  const collected: DetectedResource[] = [];
+
+  const knownPage = detectKnownVideoPage(tab.url, tab.title, STORE_COMPLIANT);
+  if (knownPage) {
+    collected.push({ ...knownPage, tabId });
+  }
+
+  if (!STORE_COMPLIANT || !isYouTubeHost(tab.url)) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        files: ['content-script.js'],
+      });
+    } catch {}
+
+    try {
+      const resp = (await chrome.tabs.sendMessage(tabId, { type: 'NF_RESCAN_PAGE' })) as
+        | { ok?: boolean; resources?: DetectedResource[] }
+        | undefined;
+      if (resp?.resources) {
+        for (const r of resp.resources) {
+          collected.push({ ...r, tabId });
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    } catch {}
+  }
+
+  if (collected.length > 0) {
+    return recordTabResources(tabId, collected);
+  }
+  return getTabResources(tabId);
+}
+
+// --- Universal Default Browser Download Interception (ALL HTTP/HTTPS/FTP downloads go through NovaFetch!) ---
 chrome.downloads.onCreated.addListener((item) => {
   if (handledDownloadIds.has(item.id)) return;
   handledDownloadIds.add(item.id);
   setTimeout(() => handledDownloadIds.delete(item.id), 30000);
 
-  void (async () => {
-    const settings = await getSettings();
-    if (!settings.downloadInterceptionEnabled) return;
+  // Fast synchronous guards before any async storage read so fast downloads don't complete before pausing
+  if (item.incognito || item.byExtensionId) return;
+  const targetUrl = item.finalUrl || item.url;
+  if (!targetUrl || !/^(https?|ftp):\/\//i.test(targetUrl)) return;
+  if (STORE_COMPLIANT && isYouTubeHost(targetUrl)) return;
 
-    // Never intercept incognito, extension-initiated, blob:, data:, or browser-internal downloads
-    if (item.incognito) return;
-    if (item.byExtensionId) return;
-    const targetUrl = item.finalUrl || item.url;
-    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return;
-    if (STORE_COMPLIANT && isYouTubeHost(targetUrl)) return;
+  // Pause immediately on tick 0 so even fast small files don't slip past before getSettings() resolves
+  const pausePromise = (async () => {
+    try {
+      await chrome.downloads.pause(item.id);
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+
+  void (async () => {
+    const paused = await pausePromise;
+    const settings = await getSettings();
+
+    const shouldResumeAndSkip = async () => {
+      if (paused) {
+        try {
+          await chrome.downloads.resume(item.id);
+        } catch {}
+      }
+    };
+
+    if (!settings.downloadInterceptionEnabled) {
+      await shouldResumeAndSkip();
+      return;
+    }
 
     try {
       const host = new URL(targetUrl).hostname;
-      if (isSiteExcluded(host, settings.excludedSites)) return;
+      if (isSiteExcluded(host, settings.excludedSites)) {
+        await shouldResumeAndSkip();
+        return;
+      }
     } catch {
+      await shouldResumeAndSkip();
       return;
     }
 
-    // Skip tiny files that complete faster than handover roundtrip
-    if (item.totalBytes > 0 && item.totalBytes < settings.interceptionMinSizeBytes) {
+    if (settings.interceptionMinSizeBytes > 0 && item.totalBytes > 0 && item.totalBytes < settings.interceptionMinSizeBytes) {
+      await shouldResumeAndSkip();
       return;
     }
 
-    // Pause browser download while handing over to NovaFetch desktop
-    try {
-      await chrome.downloads.pause(item.id);
-    } catch {
-      // Download already finished or cannot be paused; never interfere
-      return;
-    }
-
+    const baseName = item.filename ? item.filename.split(/[/\\]/).pop() : undefined;
     const resp = await sendNativeCommand(
-      'enqueue_download',
+      'open_download_dialog',
       {
         url: targetUrl,
-        filename: item.filename ? item.filename.split(/[/\\]/).pop() : undefined,
-        engine: 'auto',
-        startImmediately: true,
+        filename: baseName || extractFilenameFromUrl(targetUrl),
+        fileSizeBytes: item.totalBytes > 0 ? item.totalBytes : undefined,
         headers: {
           referer: item.referrer || undefined,
           userAgent: navigator.userAgent,
         },
       },
       `chrome-handover-${item.id}-${Date.now()}`,
-      4500,
+      12000,
     );
 
     if (resp.ok && resp.data?.accepted === true) {
-      // Desktop durably accepted the job -> safely cancel & erase browser entry
       try {
-        await chrome.downloads.cancel(item.id);
-        await chrome.downloads.erase({ id: item.id });
+        const [fresh] = await chrome.downloads.search({ id: item.id });
+        if (fresh?.state === 'complete') {
+          await chrome.downloads.removeFile(item.id).catch(() => {});
+        } else {
+          await chrome.downloads.cancel(item.id).catch(() => {});
+        }
+        await chrome.downloads.erase({ id: item.id }).catch(() => {});
       } catch {}
     } else {
-      // Desktop offline, rejected, or timed out -> ALWAYS resume native browser download
-      try {
-        await chrome.downloads.resume(item.id);
-      } catch {}
+      // Desktop offline or rejected -> safely resume Chrome's built-in download
+      await shouldResumeAndSkip();
     }
   })();
 });
@@ -355,10 +558,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return;
           }
           const items = (msg.resources as DetectedResource[] | undefined) ?? [];
+          const accepted: DetectedResource[] = [];
           for (const item of items) {
-            const check = classifyMediaUrl(item.url, item.mimeType, STORE_COMPLIANT);
+            if (item.source === 'page') {
+              if (!STORE_COMPLIANT || !isYouTubeHost(item.url)) {
+                accepted.push({ ...item, tabId, frameId: sender.frameId, detectedAt: Date.now() });
+              }
+              continue;
+            }
+            const check = classifyMediaUrl(item.url, item.mimeType, STORE_COMPLIANT, {
+              defaultKind: item.source === 'dom' ? item.kind : undefined,
+            });
             if (check.eligible && check.kind) {
-              recordTabResource(tabId, {
+              accepted.push({
                 ...item,
                 kind: check.kind,
                 tabId,
@@ -367,7 +579,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               });
             }
           }
-          sendResponse({ ok: true, resources: tabMedia.get(tabId) ?? [] });
+          const resources = await recordTabResources(tabId, accepted);
+          sendResponse({ ok: true, resources });
           return;
         }
 
@@ -375,7 +588,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const tabId = Number(msg.tabId);
           sendResponse({
             ok: true,
-            resources: tabMedia.get(tabId) ?? [],
+            resources: await getTabResources(tabId),
+            storeCompliant: STORE_COMPLIANT,
+          });
+          return;
+        }
+
+        case 'SCAN_TAB_NOW': {
+          const tabId = Number(msg.tabId);
+          const resources = await scanTabNow(tabId);
+          sendResponse({
+            ok: true,
+            resources,
             storeCompliant: STORE_COMPLIANT,
           });
           return;
@@ -388,7 +612,88 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'OPEN_DESKTOP': {
-          const res = await sendNativeCommand('open_app', undefined, undefined, 6000);
+          const res = await sendNativeCommand('open_app', undefined, undefined, 8000);
+          sendResponse(res);
+          return;
+        }
+
+        case 'ANALYZE_MEDIA': {
+          const url = String(msg.url ?? '');
+          if (STORE_COMPLIANT && isYouTubeHost(url)) {
+            sendResponse({
+              ok: false,
+              error: { code: 'POLICY_EXCLUDED', message: 'YouTube downloading is disabled in the Chrome Web Store build.' },
+            });
+            return;
+          }
+          const res = await sendNativeCommand(
+            'analyze_url',
+            {
+              url,
+              headers: {
+                referer: msg.referer ? String(msg.referer) : undefined,
+                userAgent: navigator.userAgent,
+              },
+            },
+            undefined,
+            30000,
+          );
+          sendResponse(res);
+          return;
+        }
+
+        case 'OPEN_DOWNLOAD_DIALOG': {
+          const url = String(msg.url ?? '');
+          if (STORE_COMPLIANT && isYouTubeHost(url)) {
+            sendResponse({
+              ok: false,
+              error: { code: 'POLICY_EXCLUDED', message: 'YouTube downloading is disabled in the Chrome Web Store build.' },
+            });
+            return;
+          }
+          const res = await sendNativeCommand(
+            'open_download_dialog',
+            {
+              url,
+              title: msg.title ? String(msg.title) : undefined,
+              filename: msg.filename ? String(msg.filename) : undefined,
+              qualityLabel: msg.qualityLabel ? String(msg.qualityLabel) : undefined,
+              formatId: msg.formatId ? String(msg.formatId) : undefined,
+              audioFormatId: msg.audioFormatId ? String(msg.audioFormatId) : undefined,
+              audioOnly: typeof msg.audioOnly === 'boolean' ? msg.audioOnly : undefined,
+              fileSizeBytes: typeof msg.fileSizeBytes === 'number' ? msg.fileSizeBytes : undefined,
+              thumbnail: msg.thumbnail ? String(msg.thumbnail) : undefined,
+              headers: {
+                referer: msg.referer ? String(msg.referer) : undefined,
+                userAgent: navigator.userAgent,
+              },
+            },
+            undefined,
+            15000,
+          );
+          sendResponse(res);
+          return;
+        }
+
+        case 'OPEN_BATCH_DIALOG': {
+          const rawItems = (msg.items as Array<{ url: string; filename?: string; sizeBytes?: number }> | undefined) ?? [];
+          const eligible = rawItems.filter(
+            (it) => /^https?:\/\//i.test(it.url) && (!STORE_COMPLIANT || !isYouTubeHost(it.url)),
+          );
+          const referer = msg.referer ? String(msg.referer) : undefined;
+          const res = await sendNativeCommand(
+            'open_batch_dialog',
+            {
+              items: eligible.map((it) => ({
+                url: it.url,
+                filename: it.filename,
+                fileSizeBytes: it.sizeBytes,
+                headers: { referer, userAgent: navigator.userAgent },
+              })),
+            },
+            undefined,
+            15000,
+          );
           sendResponse(res);
           return;
         }
@@ -402,16 +707,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             });
             return;
           }
-          const res = await sendNativeCommand('enqueue_download', {
-            url,
-            filename: msg.filename ? String(msg.filename) : undefined,
-            engine: 'auto',
-            startImmediately: true,
-            headers: {
-              referer: msg.referer ? String(msg.referer) : undefined,
-              userAgent: navigator.userAgent,
+          const res = await sendNativeCommand(
+            'enqueue_download',
+            {
+              url,
+              filename: msg.filename ? String(msg.filename) : undefined,
+              engine: 'auto',
+              startImmediately: true,
+              deferAnalysis: true,
+              headers: {
+                referer: msg.referer ? String(msg.referer) : undefined,
+                userAgent: navigator.userAgent,
+              },
             },
-          });
+            undefined,
+            25000,
+          );
           sendResponse(res);
           return;
         }
@@ -421,14 +732,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             (u) => /^https?:\/\//i.test(u) && (!STORE_COMPLIANT || !isYouTubeHost(u)),
           );
           const referer = msg.referer ? String(msg.referer) : undefined;
-          const res = await sendNativeCommand('enqueue_batch', {
-            items: urls.map((url) => ({
-              url,
-              engine: 'auto',
-              startImmediately: true,
-              headers: { referer, userAgent: navigator.userAgent },
-            })),
-          });
+          const res = await sendNativeCommand(
+            'enqueue_batch',
+            {
+              items: urls.map((url) => ({
+                url,
+                engine: 'auto',
+                startImmediately: true,
+                deferAnalysis: true,
+                headers: { referer, userAgent: navigator.userAgent },
+              })),
+            },
+            undefined,
+            25000,
+          );
           sendResponse(res);
           return;
         }

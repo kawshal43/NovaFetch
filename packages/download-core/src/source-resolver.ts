@@ -19,7 +19,19 @@ export interface ResolveSourceOptions {
   headers?: { referer?: string; userAgent?: string };
   proxyUrl?: string;
   forceEngine?: 'auto' | 'aria2' | 'yt-dlp';
+  allowPlaylist?: boolean;
   timeoutMs?: number;
+}
+
+function isExplicitPlaylistUrl(rawUrl: string): boolean {
+  // Never treat YouTube auto-generated Mix/Radio URLs or single watch?v=... links as playlists
+  if (/[?&]list=RD/i.test(rawUrl) || /[?&]start_radio=1/i.test(rawUrl)) {
+    return false;
+  }
+  if (/[?&]v=[a-zA-Z0-9_-]+/i.test(rawUrl)) {
+    return false;
+  }
+  return /[?&]list=|[/-]playlist/i.test(rawUrl);
 }
 
 function parseContentDispositionFilename(header: string | null): string | null {
@@ -43,7 +55,9 @@ function filenameFromUrl(rawUrl: string): string {
     const parsed = new URL(rawUrl);
     const seg = parsed.pathname.split('/').filter(Boolean).pop();
     if (seg) {
-      return sanitizeFilename(decodeURIComponent(seg));
+      const decoded = decodeURIComponent(seg);
+      const leaf = decoded.split(/[/\\]/).filter(Boolean).pop() || decoded;
+      return sanitizeFilename(leaf);
     }
   } catch {}
   return 'download.bin';
@@ -72,8 +86,8 @@ async function probeHttpHeaders(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     let res = await fetch(url, { method: 'HEAD', headers: reqHeaders, redirect: 'follow', signal: controller.signal });
-    // Some servers reject HEAD (405/501/403) — fall back to a 1-byte Range GET
-    if (res.status === 405 || res.status === 501 || res.status === 400) {
+    // Some servers/CDNs reject HEAD (405/501/400/403 on GET-signed URLs) — fall back to a 1-byte Range GET
+    if (res.status === 405 || res.status === 501 || res.status === 400 || res.status === 403) {
       res = await fetch(url, {
         method: 'GET',
         headers: { ...reqHeaders, Range: 'bytes=0-0' },
@@ -272,7 +286,8 @@ export async function analyzeWithYtDlp(
 
     const hasVideoOnly = formats.some((f) => f.hasVideo && !f.hasAudio);
     const hasAudioOnly = formats.some((f) => !f.hasVideo && f.hasAudio);
-    const ext = String(info.ext ?? 'mp4');
+    const hasAnyVideo = formats.some((f) => f.hasVideo) || (typeof info.vcodec === 'string' && info.vcodec !== 'none');
+    const ext = hasAnyVideo ? 'mp4' : String(info.ext ?? 'mp4');
     const bestSize =
       typeof info.filesize === 'number'
         ? info.filesize
@@ -362,14 +377,14 @@ export async function resolveDownloadSource(rawUrl: string, options: ResolveSour
 
   // HLS / MPEG-DASH or forced yt-dlp -> yt-dlp analyzer
   if (inferred === 'hls' || inferred === 'dash' || options.forceEngine === 'yt-dlp') {
-    const looksLikePlaylist = /[?&]list=|[/-]playlist/i.test(normalizedUrl);
+    const looksLikePlaylist = options.allowPlaylist !== false && isExplicitPlaylistUrl(normalizedUrl);
     return analyzeWithYtDlp(normalizedUrl, options, looksLikePlaylist);
   }
 
   // For non-HLS/DASH HTTP/HTTPS URLs when yt-dlp is not explicitly forced, run a fast HEAD probe first.
   // If the server serves a direct file/media attachment (not HTML and not an HLS/DASH manifest),
   // preserve RFC 5987 UTF-8/Sinhala Content-Disposition filename and route directly to multi-connection aria2.
-  const looksLikeKnownVideoPlatform = /(youtube\.com|youtu\.be|vimeo\.com|tiktok\.com|twitch\.tv|facebook\.com|fb\.watch|instagram\.com|twitter\.com|x\.com|reddit\.com|dailymotion\.com|soundcloud\.com|bilibili\.com)/i.test(
+  const looksLikeKnownVideoPlatform = /(youtube\.com|youtu\.be|vimeo\.com|tiktok\.com|twitch\.tv|facebook\.com|fb\.watch|instagram\.com|twitter\.com|x\.com|reddit\.com|dailymotion\.com|soundcloud\.com|bilibili\.com|ted\.com\/talks|rumble\.com|streamable\.com|loom\.com)/i.test(
     normalizedUrl,
   );
 
@@ -441,6 +456,6 @@ export async function resolveDownloadSource(rawUrl: string, options: ResolveSour
   }
 
   // Webpage or media platform URL -> analyze dynamically with yt-dlp
-  const looksLikePlaylist = /[?&]list=|[/-]playlist/i.test(normalizedUrl);
+  const looksLikePlaylist = options.allowPlaylist !== false && isExplicitPlaylistUrl(normalizedUrl);
   return analyzeWithYtDlp(normalizedUrl, options, looksLikePlaylist);
 }

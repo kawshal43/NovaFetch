@@ -22,6 +22,13 @@ import {
   type ResolvedEnginePaths,
 } from '@novafetch/download-core';
 import { probeMediaFile } from '@novafetch/media-core';
+import {
+  getExtensionSetupInfo,
+  openBrowserExtensionsPage,
+  openChromeSetupGuideTab,
+  openExtensionFolderInExplorer,
+} from './browser-extension-helper.js';
+import type { DownloadPopupManager } from './download-popup-manager.js';
 import type { RotatingLogger } from './logger.js';
 import {
   getNativeMessagingRegistrationStatus,
@@ -32,6 +39,7 @@ import type { SecureNamedPipeServer } from './pipe-server.js';
 
 export interface IpcContext {
   getWindow: () => BrowserWindow | null;
+  popupManager: DownloadPopupManager;
   db: NovaFetchDatabase;
   repo: NovaFetchRepository;
   controller: DownloadController;
@@ -39,6 +47,7 @@ export interface IpcContext {
   pipeServer: SecureNamedPipeServer;
   logger: RotatingLogger;
   userDataDir: string;
+  resourceRoot: string;
   isPortable: boolean;
   allowedDevOrigin: string | null;
   getAllowedExtensionIds: () => string[];
@@ -151,8 +160,8 @@ export function registerIpcHandlers(ctx: IpcContext): void {
     throw new Error('Target file and directory no longer exist.');
   });
 
-  handleSecure('app:selectDirectory', ctx, async (_ev, defaultPath) => {
-    const win = ctx.getWindow();
+  handleSecure('app:selectDirectory', ctx, async (ev, defaultPath) => {
+    const win = BrowserWindow.fromWebContents(ev.sender) ?? ctx.getWindow();
     const opts: Electron.OpenDialogOptions = {
       properties: ['openDirectory', 'createDirectory'],
       defaultPath: typeof defaultPath === 'string' && defaultPath ? defaultPath : undefined,
@@ -189,8 +198,15 @@ export function registerIpcHandlers(ctx: IpcContext): void {
 
   handleSecure('app:readClipboardUrl', ctx, async () => {
     const text = (await Promise.resolve(clipboard.readText())).trim();
-    const check = validateDownloadUrl(text);
-    return check.valid ? check.normalized ?? text : null;
+    if (!text) return null;
+    const validLines = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => validateDownloadUrl(line))
+      .filter((res) => res.valid && res.normalized)
+      .map((res) => res.normalized as string);
+    return validLines.length > 0 ? validLines.join('\n') : null;
   });
 
   handleSecure('app:writeClipboard', ctx, (_ev, text) => {
@@ -236,7 +252,7 @@ export function registerIpcHandlers(ctx: IpcContext): void {
     const batch = EnqueueBatchRequestSchema.parse(rawPayload);
     const created = [];
     for (const item of batch.items) {
-      created.push(await ctx.controller.enqueueDownload(item));
+      created.push(await ctx.controller.enqueueDownload({ ...item, deferAnalysis: item.deferAnalysis ?? true }));
     }
     return created;
   });
@@ -377,7 +393,7 @@ export function registerIpcHandlers(ctx: IpcContext): void {
     const parsed = AppSettingsSchema.parse(rawSettings);
     const saved = await ctx.controller.applySettings(parsed);
     ctx.logger.setLevel(saved.advanced.logLevel);
-    if (app.isPackaged && process.platform === 'win32') {
+    if (app.isPackaged && (process.platform === 'win32' || process.platform === 'darwin')) {
       try {
         app.setLoginItemSettings({ openAtLogin: saved.general.launchAtStartup });
       } catch {}
@@ -459,5 +475,47 @@ export function registerIpcHandlers(ctx: IpcContext): void {
   handleSecure('engines:unregisterNativeHost', ctx, () => {
     unregisterNativeMessagingHost();
     return getNativeMessagingRegistrationStatus(ctx.enginePaths.nativeHost);
+  });
+
+  // --- Add to Chrome / Browser Extension Setup ---
+
+  handleSecure('extension:getInfo', ctx, () => {
+    const extId = ctx.getAllowedExtensionIds()[0] ?? APP_BRANDING.devExtensionId;
+    return getExtensionSetupInfo(ctx.resourceRoot, extId);
+  });
+
+  handleSecure('extension:openExtensionsPage', ctx, async (_ev, rawArg) => {
+    const arg = z
+      .object({
+        browserId: z.enum(['chrome', 'edge', 'brave', 'vivaldi', 'opera']).optional(),
+        alsoOpenGuide: z.boolean().optional(),
+      })
+      .optional()
+      .parse(rawArg);
+    return openBrowserExtensionsPage(ctx.resourceRoot, arg?.browserId, Boolean(arg?.alsoOpenGuide));
+  });
+
+  handleSecure('extension:openFolder', ctx, async () => openExtensionFolderInExplorer(ctx.resourceRoot));
+
+  handleSecure('extension:openSetupTab', ctx, async () => openChromeSetupGuideTab(ctx.resourceRoot));
+
+  // --- Standalone Download Popup Windows ---
+
+  handleSecure('popup:getSession', ctx, (_ev, popupId) => ctx.popupManager.getSession(IdSchema.parse(popupId)));
+
+  handleSecure('popup:close', ctx, (_ev, popupId) => {
+    ctx.popupManager.closePopup(IdSchema.parse(popupId));
+    return { ok: true };
+  });
+
+  handleSecure('popup:showMainApp', ctx, () => {
+    ctx.popupManager.showMainApp();
+    return { ok: true };
+  });
+
+  handleSecure('popup:openJobProgress', ctx, (_ev, rawJobId) => {
+    const job = ctx.repo.getDownload(IdSchema.parse(rawJobId));
+    if (!job) throw new Error('Download job not found');
+    return ctx.popupManager.openJobProgressPopup(job.id, job.filename, job.saveDir, job.url);
   });
 }

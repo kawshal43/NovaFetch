@@ -6,12 +6,17 @@ use protocol::{
 };
 use serde::Deserialize;
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 
 const HOST_VERSION: &str = "novafetch-native-host 1.0.0";
 
@@ -40,13 +45,37 @@ fn resolve_runtime_ipc_path() -> PathBuf {
     if let Ok(custom) = env::var("NOVAFETCH_IPC_DESCRIPTOR") {
         return PathBuf::from(custom);
     }
-    let local_app_data = env::var("LOCALAPPDATA")
-        .or_else(|_| env::var("USERPROFILE").map(|u| format!("{}\\AppData\\Local", u)))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(local_app_data)
-        .join("NovaFetch")
-        .join("runtime")
-        .join("ipc.json")
+    #[cfg(windows)]
+    {
+        let local_app_data = env::var("LOCALAPPDATA")
+            .or_else(|_| env::var("USERPROFILE").map(|u| format!("{}\\AppData\\Local", u)))
+            .unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(local_app_data)
+            .join("NovaFetch")
+            .join("runtime")
+            .join("ipc.json")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("NovaFetch")
+            .join("runtime")
+            .join("ipc.json")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
+            let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            format!("{}/.local/share", home)
+        });
+        PathBuf::from(base)
+            .join("NovaFetch")
+            .join("runtime")
+            .join("ipc.json")
+    }
 }
 
 fn load_allowed_origins() -> Vec<String> {
@@ -82,7 +111,27 @@ fn is_safe_desktop_executable(path: &Path) -> bool {
         Some(n) => n.to_ascii_lowercase(),
         None => return false,
     };
-    file_name == "novafetch.exe" || file_name == "electron.exe"
+    #[cfg(windows)]
+    {
+        file_name == "novafetch.exe" || file_name == "electron.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        file_name == "novafetch" || file_name == "electron"
+    }
+}
+
+fn is_safe_pipe_name(pipe_name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        pipe_name.starts_with(r"\\.\pipe\novafetch-ipc-")
+    }
+    #[cfg(unix)]
+    {
+        let p = Path::new(pipe_name);
+        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        p.is_absolute() && fname.starts_with("novafetch-ipc-") && fname.ends_with(".sock")
+    }
 }
 
 fn try_launch_desktop(desc: &RuntimeIpcDescriptor) -> bool {
@@ -96,6 +145,7 @@ fn try_launch_desktop(desc: &RuntimeIpcDescriptor) -> bool {
         return false;
     }
     let mut cmd = Command::new(exe_path);
+    cmd.env_remove("ELECTRON_RUN_AS_NODE");
     if let Some(args) = &desc.desktop_args {
         cmd.args(args);
     }
@@ -111,6 +161,7 @@ fn try_launch_desktop(desc: &RuntimeIpcDescriptor) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn send_to_named_pipe(pipe_name: &str, envelope: &PipeEnvelope) -> Result<NativeResponse, String> {
     let mut pipe = OpenOptions::new()
         .read(true)
@@ -135,6 +186,32 @@ fn send_to_named_pipe(pipe_name: &str, envelope: &PipeEnvelope) -> Result<Native
     }
     serde_json::from_str::<NativeResponse>(resp_line.trim())
         .map_err(|e| format!("INVALID_PIPE_RESPONSE: {}", e))
+}
+
+#[cfg(unix)]
+fn send_to_named_pipe(pipe_name: &str, envelope: &PipeEnvelope) -> Result<NativeResponse, String> {
+    let mut stream = UnixStream::connect(pipe_name).map_err(|e| format!("SOCKET_UNAVAILABLE: {}", e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut line = serde_json::to_string(envelope).map_err(|e| format!("SERIALIZE_ERROR: {}", e))?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("SOCKET_WRITE_ERROR: {}", e))?;
+    stream.flush().map_err(|e| format!("SOCKET_FLUSH_ERROR: {}", e))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("SOCKET_READ_ERROR: {}", e))?;
+
+    if resp_line.trim().is_empty() {
+        return Err("EMPTY_SOCKET_RESPONSE".to_string());
+    }
+    serde_json::from_str::<NativeResponse>(resp_line.trim())
+        .map_err(|e| format!("INVALID_SOCKET_RESPONSE: {}", e))
 }
 
 fn forward_request(req: NativeRequest, origin_ext_id: &str) -> NativeResponse {
@@ -162,11 +239,11 @@ fn forward_request(req: NativeRequest, origin_ext_id: &str) -> NativeResponse {
         }
     };
 
-    if !desc.pipe_name.starts_with(r"\\.\pipe\novafetch-ipc-") {
+    if !is_safe_pipe_name(&desc.pipe_name) {
         return NativeResponse::err(
             req_id,
             "UNSAFE_PIPE_NAME",
-            "Refusing connection to unrecognized Windows named pipe",
+            "Refusing connection to unrecognized local IPC endpoint",
         );
     }
 
@@ -181,7 +258,12 @@ fn forward_request(req: NativeRequest, origin_ext_id: &str) -> NativeResponse {
         Err(err_msg) => {
             let should_auto_launch = matches!(
                 req.command.as_str(),
-                "open_app" | "analyze_url" | "enqueue_download" | "enqueue_batch"
+                "open_app"
+                    | "analyze_url"
+                    | "enqueue_download"
+                    | "enqueue_batch"
+                    | "open_download_dialog"
+                    | "open_batch_dialog"
             );
             if !should_auto_launch {
                 return NativeResponse::err(
@@ -207,7 +289,7 @@ fn forward_request(req: NativeRequest, origin_ext_id: &str) -> NativeResponse {
         thread::sleep(Duration::from_millis(250));
         if let Ok(fresh_text) = fs::read_to_string(&ipc_path) {
             if let Ok(fresh_desc) = serde_json::from_str::<RuntimeIpcDescriptor>(&fresh_text) {
-                if fresh_desc.pipe_name.starts_with(r"\\.\pipe\novafetch-ipc-") {
+                if is_safe_pipe_name(&fresh_desc.pipe_name) {
                     let retry_env = PipeEnvelope {
                         auth_token: fresh_desc.token,
                         origin_extension_id: origin_ext_id.to_string(),

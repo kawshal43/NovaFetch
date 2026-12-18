@@ -13,14 +13,16 @@ const EXT_POPUP_HTML = path.join(REPO_ROOT, 'release', 'chrome-extension-unpacke
 fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });
 
 async function launchApp(userDataDir: string, downloadDir: string, extraArgs: string[] = []): Promise<{ app: ElectronApplication; page: Page }> {
+  const launchEnv: Record<string, string | undefined> = {
+    ...process.env,
+    NOVAFETCH_TEST_USER_DATA: userDataDir,
+    NOVAFETCH_TEST_DOWNLOAD_DIR: downloadDir,
+    NOVAFETCH_IPC_DESCRIPTOR: path.join(userDataDir, 'ipc.json'),
+  };
+  delete launchEnv.ELECTRON_RUN_AS_NODE;
   const app = await electron.launch({
     args: [MAIN_CJS, ...extraArgs],
-    env: {
-      ...process.env,
-      NOVAFETCH_TEST_USER_DATA: userDataDir,
-      NOVAFETCH_TEST_DOWNLOAD_DIR: downloadDir,
-      NOVAFETCH_IPC_DESCRIPTOR: path.join(userDataDir, 'ipc.json'),
-    },
+    env: launchEnv as Record<string, string>,
   });
   const page = await app.firstWindow();
   await page.waitForSelector('[data-testid="status-bar"]', { timeout: 25000 });

@@ -73,17 +73,28 @@ export class ProcessTracker {
     let killed = 0;
     try {
       const entries = JSON.parse(fs.readFileSync(this.pidFilePath, 'utf8')) as TrackedPidEntry[];
-      const allowedNames = new Set(['aria2c.exe', 'yt-dlp.exe', 'ffmpeg.exe', 'ffprobe.exe', 'deno.exe']);
+      const allowedNames = new Set([
+        'aria2c.exe',
+        'yt-dlp.exe',
+        'ffmpeg.exe',
+        'ffprobe.exe',
+        'deno.exe',
+        'aria2c',
+        'yt-dlp',
+        'ffmpeg',
+        'ffprobe',
+        'deno',
+      ]);
       for (const entry of entries) {
         if (entry.ownerPid === process.pid) continue;
         if (this.isPidAlive(entry.ownerPid)) continue; // Another live NovaFetch instance owns it
         if (!this.isPidAlive(entry.pid)) continue;
-        if (process.platform === 'win32') {
-          const image = this.getWindowsProcessImageName(entry.pid);
-          if (image && allowedNames.has(image.toLowerCase())) {
-            this.killProcessTree(entry.pid);
-            killed++;
-          }
+        const image = process.platform === 'win32'
+          ? this.getWindowsProcessImageName(entry.pid)
+          : this.getUnixProcessImageName(entry.pid);
+        if (image && allowedNames.has(path.basename(image).toLowerCase())) {
+          this.killProcessTree(entry.pid);
+          killed++;
         }
       }
     } catch {
@@ -111,6 +122,19 @@ export class ProcessTracker {
       );
       const match = out.match(/^"([^"]+)"/);
       return match?.[1] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private getUnixProcessImageName(pid: number): string | null {
+    try {
+      const out = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], {
+        encoding: 'utf8',
+        timeout: 4000,
+      });
+      const trimmed = out.trim();
+      return trimmed.length > 0 ? trimmed : null;
     } catch {
       return null;
     }

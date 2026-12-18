@@ -14,6 +14,7 @@ const elCountVideo = document.getElementById('count-video')!;
 const elCountAudio = document.getElementById('count-audio')!;
 const elCountFile = document.getElementById('count-file')!;
 const elBtnDownloadAll = document.getElementById('btn-download-all') as HTMLButtonElement;
+const elBtnRescan = document.getElementById('btn-rescan') as HTMLButtonElement;
 const elPermBanner = document.getElementById('permission-banner')!;
 const elPolicyBanner = document.getElementById('policy-banner')!;
 const elChkFloating = document.getElementById('chk-floating') as HTMLInputElement;
@@ -44,7 +45,14 @@ function renderList(container: HTMLElement, items: DetectedResource[], emptyText
 
     const meta = document.createElement('div');
     meta.className = 'nf-item-meta';
-    meta.textContent = `${item.kind.toUpperCase()} · ${formatBytesShort(item.sizeBytes)} · ${item.source}`;
+    const sourceLabel = item.source === 'page' ? 'Page Video' : item.source;
+    const sizeLabel =
+      item.sizeBytes && item.sizeBytes > 0
+        ? formatBytesShort(item.sizeBytes)
+        : item.kind === 'video' || item.kind === 'stream'
+          ? 'Auto MP4'
+          : 'Direct';
+    meta.textContent = `${item.kind.toUpperCase()} · ${sizeLabel} · ${sourceLabel}`;
 
     info.appendChild(name);
     info.appendChild(meta);
@@ -53,23 +61,31 @@ function renderList(container: HTMLElement, items: DetectedResource[], emptyText
     btn.className = 'nf-btn nf-btn-primary nf-btn-xs';
     btn.textContent = 'Download';
     btn.addEventListener('click', () => {
-      btn.disabled = true;
-      btn.textContent = 'Sending...';
-      chrome.runtime.sendMessage(
-        {
-          type: 'SEND_DOWNLOAD',
-          url: item.url,
-          filename: item.filename,
-          referer: currentTabUrl,
-        },
-        (resp: { ok?: boolean } | undefined) => {
-          btn.textContent = resp?.ok ? 'Sent ✓' : 'Failed';
-          setTimeout(() => {
-            btn.disabled = false;
-            btn.textContent = 'Download';
-          }, 2000);
-        },
-      );
+      void (async () => {
+        btn.disabled = true;
+        btn.textContent = 'Sending...';
+        try {
+          const resp = (await chrome.runtime.sendMessage({
+            type: 'OPEN_DOWNLOAD_DIALOG',
+            url: item.url,
+            filename: item.filename,
+            qualityLabel: item.kind === 'video' || item.kind === 'stream' ? 'Auto MP4' : item.kind.toUpperCase(),
+            audioOnly: item.kind === 'audio',
+            fileSizeBytes: item.sizeBytes,
+            referer: currentTabUrl,
+          })) as { ok?: boolean; error?: { message?: string } } | undefined;
+          btn.textContent = resp?.ok ? 'Opened ✓' : 'Failed';
+          if (!resp?.ok && resp?.error?.message) {
+            btn.title = resp.error.message;
+          }
+        } catch {
+          btn.textContent = 'Failed';
+        }
+        setTimeout(() => {
+          btn.disabled = false;
+          btn.textContent = 'Download';
+        }, 2000);
+      })();
     });
 
     row.appendChild(info);
@@ -96,7 +112,8 @@ function renderResources(resources: DetectedResource[]): void {
 }
 
 async function checkDesktopStatus(): Promise<void> {
-  chrome.runtime.sendMessage({ type: 'PING_DESKTOP' }, (resp: { ok?: boolean } | undefined) => {
+  try {
+    const resp = (await chrome.runtime.sendMessage({ type: 'PING_DESKTOP' })) as { ok?: boolean } | undefined;
     if (resp?.ok) {
       elStatus.textContent = 'Desktop Connected';
       elStatus.className = 'nf-status-pill connected';
@@ -104,20 +121,28 @@ async function checkDesktopStatus(): Promise<void> {
       elStatus.textContent = 'Desktop Offline';
       elStatus.className = 'nf-status-pill offline';
     }
-  });
+  } catch {
+    elStatus.textContent = 'Desktop Offline';
+    elStatus.className = 'nf-status-pill offline';
+  }
 }
 
-async function refreshTabMedia(): Promise<void> {
+async function scanAndRefreshTabMedia(): Promise<void> {
   if (currentTabId === null) return;
-  chrome.runtime.sendMessage(
-    { type: 'GET_TAB_MEDIA', tabId: currentTabId },
-    (resp: { ok?: boolean; resources?: DetectedResource[]; storeCompliant?: boolean } | undefined) => {
-      if (resp?.storeCompliant && currentHost && isYouTubeHost(currentHost)) {
-        elPolicyBanner.classList.remove('nf-hidden');
-      }
-      renderResources(resp?.resources ?? []);
-    },
-  );
+  try {
+    const resp = (await chrome.runtime.sendMessage({
+      type: 'SCAN_TAB_NOW',
+      tabId: currentTabId,
+    })) as { ok?: boolean; resources?: DetectedResource[]; storeCompliant?: boolean } | undefined;
+    if (resp?.storeCompliant && currentHost && isYouTubeHost(currentHost)) {
+      elPolicyBanner.classList.remove('nf-hidden');
+    } else {
+      elPolicyBanner.classList.add('nf-hidden');
+    }
+    renderResources(resp?.resources ?? []);
+  } catch {
+    renderResources([]);
+  }
 }
 
 async function initPopup(): Promise<void> {
@@ -133,10 +158,12 @@ async function initPopup(): Promise<void> {
       elSite.textContent = currentHost;
 
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        const originPattern = `${parsed.origin}/*`;
-        const hasPerm = await chrome.permissions.contains({ origins: [originPattern] });
-        if (!hasPerm) {
+        const hasAll = await chrome.permissions.contains({ origins: ['http://*/*', 'https://*/*'] });
+        const hasOrigin = hasAll || (await chrome.permissions.contains({ origins: [`${parsed.origin}/*`] }));
+        if (!hasOrigin) {
           elPermBanner.classList.remove('nf-hidden');
+        } else {
+          elPermBanner.classList.add('nf-hidden');
         }
       }
     } catch {
@@ -144,89 +171,105 @@ async function initPopup(): Promise<void> {
     }
   }
 
-  chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (resp: { settings?: { floatingButtonEnabled: boolean; downloadInterceptionEnabled: boolean; excludedSites: string[] } } | undefined) => {
+  try {
+    const resp = (await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' })) as
+      | { settings?: { floatingButtonEnabled: boolean; downloadInterceptionEnabled: boolean; excludedSites: string[] } }
+      | undefined;
     const s = resp?.settings;
-    if (!s) return;
-    elChkFloating.checked = s.floatingButtonEnabled;
-    elChkHandover.checked = s.downloadInterceptionEnabled;
-    const cleanHost = currentHost.replace(/^www\./, '').toLowerCase();
-    elBtnExclude.textContent = s.excludedSites.includes(cleanHost) ? 'Re-enable site' : 'Exclude site';
-  });
+    if (s) {
+      elChkFloating.checked = s.floatingButtonEnabled;
+      elChkHandover.checked = s.downloadInterceptionEnabled;
+      const cleanHost = currentHost.replace(/^www\./, '').toLowerCase();
+      elBtnExclude.textContent = s.excludedSites.includes(cleanHost) ? 'Re-enable site' : 'Exclude site';
+    }
+  } catch {}
 
-  await refreshTabMedia();
+  await scanAndRefreshTabMedia();
 }
 
 document.getElementById('btn-open-desktop')?.addEventListener('click', () => {
-  chrome.runtime.sendMessage({ type: 'OPEN_DESKTOP' }, () => {
+  void (async () => {
+    await chrome.runtime.sendMessage({ type: 'OPEN_DESKTOP' });
     setTimeout(() => void checkDesktopStatus(), 1000);
-  });
+  })();
 });
 
-document.getElementById('btn-rescan')?.addEventListener('click', async () => {
-  if (currentTabId === null) return;
-  try {
-    await chrome.tabs.sendMessage(currentTabId, { type: 'NF_RESCAN_PAGE' });
-  } catch {}
-  setTimeout(() => void refreshTabMedia(), 200);
+elBtnRescan.addEventListener('click', () => {
+  void (async () => {
+    if (currentTabId === null) return;
+    elBtnRescan.disabled = true;
+    elBtnRescan.textContent = 'Scanning...';
+    try {
+      await scanAndRefreshTabMedia();
+    } finally {
+      elBtnRescan.disabled = false;
+      elBtnRescan.textContent = 'Rescan';
+    }
+  })();
 });
 
 elBtnDownloadAll.addEventListener('click', () => {
-  if (currentResources.length === 0) return;
-  elBtnDownloadAll.disabled = true;
-  elBtnDownloadAll.textContent = 'Sending...';
-  chrome.runtime.sendMessage(
-    {
-      type: 'SEND_BATCH',
-      urls: currentResources.map((r) => r.url),
-      referer: currentTabUrl,
-    },
-    () => {
-      elBtnDownloadAll.textContent = 'Queued ✓';
-      setTimeout(() => {
-        elBtnDownloadAll.disabled = false;
-        elBtnDownloadAll.textContent = 'Download All';
-      }, 2000);
-    },
-  );
+  void (async () => {
+    if (currentResources.length === 0) return;
+    elBtnDownloadAll.disabled = true;
+    elBtnDownloadAll.textContent = 'Sending...';
+    try {
+      // Batch download -> ONLY ONE batch popup window!
+      const resp = (await chrome.runtime.sendMessage({
+        type: 'OPEN_BATCH_DIALOG',
+        items: currentResources.map((r) => ({
+          url: r.url,
+          filename: r.filename,
+          sizeBytes: r.sizeBytes,
+        })),
+        referer: currentTabUrl,
+      })) as { ok?: boolean } | undefined;
+      elBtnDownloadAll.textContent = resp?.ok ? 'Opened ✓' : 'Failed';
+    } catch {
+      elBtnDownloadAll.textContent = 'Failed';
+    }
+    setTimeout(() => {
+      elBtnDownloadAll.disabled = false;
+      elBtnDownloadAll.textContent = 'Download All';
+    }, 2000);
+  })();
 });
 
-document.getElementById('btn-grant-site')?.addEventListener('click', async () => {
-  if (!currentTabUrl) return;
-  try {
-    const originPattern = `${new URL(currentTabUrl).origin}/*`;
-    const granted = await chrome.permissions.request({ origins: [originPattern] });
-    if (granted) {
-      elPermBanner.classList.add('nf-hidden');
-      if (currentTabId !== null) {
-        await chrome.scripting.executeScript({
-          target: { tabId: currentTabId },
-          files: ['content-script.js'],
-        });
+document.getElementById('btn-grant-site')?.addEventListener('click', () => {
+  void (async () => {
+    try {
+      const granted = await chrome.permissions.request({ origins: ['http://*/*', 'https://*/*'] });
+      if (granted) {
+        elPermBanner.classList.add('nf-hidden');
+        await scanAndRefreshTabMedia();
       }
-      setTimeout(() => void refreshTabMedia(), 300);
-    }
-  } catch {}
+    } catch {}
+  })();
 });
 
 elChkFloating.addEventListener('change', () => {
-  chrome.runtime.sendMessage({
+  void chrome.runtime.sendMessage({
     type: 'UPDATE_SETTINGS',
     patch: { floatingButtonEnabled: elChkFloating.checked },
   });
 });
 
 elChkHandover.addEventListener('change', () => {
-  chrome.runtime.sendMessage({
+  void chrome.runtime.sendMessage({
     type: 'UPDATE_SETTINGS',
     patch: { downloadInterceptionEnabled: elChkHandover.checked },
   });
 });
 
 elBtnExclude.addEventListener('click', () => {
-  if (!currentHost) return;
-  chrome.runtime.sendMessage({ type: 'TOGGLE_SITE_EXCLUSION', host: currentHost }, (resp: { excluded?: boolean } | undefined) => {
+  void (async () => {
+    if (!currentHost) return;
+    const resp = (await chrome.runtime.sendMessage({
+      type: 'TOGGLE_SITE_EXCLUSION',
+      host: currentHost,
+    })) as { excluded?: boolean } | undefined;
     elBtnExclude.textContent = resp?.excluded ? 'Re-enable site' : 'Exclude site';
-  });
+  })();
 });
 
 void initPopup();

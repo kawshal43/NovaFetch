@@ -1,7 +1,8 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AppWindow,
   Archive,
+  ClipboardPaste,
   Copy,
   Download,
   ExternalLink,
@@ -11,6 +12,8 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Info,
+  ListPlus,
+  Loader2,
   Magnet,
   Music,
   Pause,
@@ -60,11 +63,39 @@ function StateBadge({ state }: { state: DownloadJobRecord['state'] }) {
     cancelled: 'bg-slate-500/10 text-slate-500 dark:text-slate-400 border-slate-500/20',
   };
   const cls = map[state] ?? 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/20';
+  const spinning =
+    state === 'connecting' ||
+    state === 'downloading' ||
+    state === 'merging' ||
+    state === 'verifying' ||
+    state === 'converting';
   return (
-    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium border capitalize ${cls}`}>
-      {state.replace('_', ' ')}
+    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border capitalize ${cls}`}>
+      {spinning && <Loader2 className="w-3 h-3 animate-spin shrink-0" />}
+      <span>{state.replace('_', ' ')}</span>
     </span>
   );
+}
+
+function isRowIndeterminate(job: DownloadJobRecord): boolean {
+  return (
+    job.state === 'connecting' ||
+    job.state === 'merging' ||
+    job.state === 'verifying' ||
+    job.state === 'converting' ||
+    (job.state === 'downloading' && job.progress <= 0)
+  );
+}
+
+function getRowSpeedLabel(job: DownloadJobRecord): string {
+  if (job.speedBps > 0) return formatSpeed(job.speedBps);
+  if (job.state === 'connecting') return 'Connecting...';
+  if (job.state === 'downloading') return 'Starting...';
+  if (job.state === 'merging') return 'Merging...';
+  if (job.state === 'verifying') return 'Finalizing...';
+  if (job.state === 'converting') return 'Converting...';
+  if (job.state === 'retrying') return 'Retrying...';
+  return '—';
 }
 
 function filterBySection(downloads: DownloadJobRecord[], section: SidebarSection): DownloadJobRecord[] {
@@ -107,6 +138,84 @@ export const DownloadsView: React.FC = () => {
     setPendingDeleteJob,
     pushToast,
   } = useAppStore();
+
+  const [quickLinks, setQuickLinks] = useState('');
+  const [quickSubmitting, setQuickSubmitting] = useState(false);
+  const quickInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const parsedQuickLinks = useMemo(() => {
+    const lines = quickLinks
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const valid: string[] = [];
+    const seen = new Set<string>();
+    let invalid = 0;
+    for (const line of lines) {
+      const check = validateDownloadUrl(line);
+      if (check.valid && check.normalized) {
+        if (!seen.has(check.normalized)) {
+          seen.add(check.normalized);
+          valid.push(check.normalized);
+        }
+      } else {
+        invalid++;
+      }
+    }
+    return { valid, invalid };
+  }, [quickLinks]);
+
+  const quickLineCount = Math.min(5, Math.max(1, quickLinks.split(/\r?\n/).length));
+
+  const handleQuickPaste = async () => {
+    const clip = await window.novafetch.app.readClipboardUrl();
+    if (!clip) {
+      pushToast('info', 'No supported link in clipboard', 'Copy an HTTP, HTTPS, FTP, or magnet link first.');
+      return;
+    }
+    setQuickLinks((prev) => {
+      const trimmed = prev.trimEnd();
+      return trimmed ? `${trimmed}\n${clip}\n` : `${clip}\n`;
+    });
+    requestAnimationFrame(() => quickInputRef.current?.focus());
+  };
+
+  const handleQuickAddToQueue = async () => {
+    if (parsedQuickLinks.valid.length === 0 || quickSubmitting) return;
+    setQuickSubmitting(true);
+    try {
+      if (parsedQuickLinks.valid.length === 1) {
+        await window.novafetch.downloads.enqueue({
+          url: parsedQuickLinks.valid[0]!,
+          engine: 'auto',
+          startImmediately: true,
+          deferAnalysis: true,
+          origin: 'desktop',
+        });
+        pushToast('success', 'Added to download queue', 'Videos auto-save as MP4 · Other files as original');
+      } else {
+        await window.novafetch.downloads.enqueueBatch(
+          parsedQuickLinks.valid.map((url) => ({
+            url,
+            engine: 'auto',
+            startImmediately: true,
+            deferAnalysis: true,
+            origin: 'desktop',
+          })),
+        );
+        pushToast(
+          'success',
+          `Added ${parsedQuickLinks.valid.length} links to queue`,
+          'Videos auto-save as MP4 · Other files as original',
+        );
+      }
+      setQuickLinks('');
+    } catch (err) {
+      pushToast('error', 'Failed to add to queue', err instanceof Error ? err.message : String(err));
+    } finally {
+      setQuickSubmitting(false);
+    }
+  };
 
   const filtered = useMemo(() => {
     let list = filterBySection(downloads, activeSection);
@@ -275,6 +384,72 @@ export const DownloadsView: React.FC = () => {
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => void handleDrop(e)}
     >
+      {/* Inline Quick-Add Links Bar: paste 1 or unlimited links (Enter = next link) -> Add to Queue */}
+      <div className="px-4 py-2.5 bg-slate-50/90 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 shrink-0">
+        <div className="flex items-start gap-2">
+          <div className="flex-1 min-w-0">
+            <textarea
+              ref={quickInputRef}
+              data-testid="quick-add-links"
+              rows={quickLineCount}
+              value={quickLinks}
+              onChange={(e) => setQuickLinks(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && parsedQuickLinks.valid.length > 0) {
+                  e.preventDefault();
+                  void handleQuickAddToQueue();
+                }
+              }}
+              placeholder="Paste link(s) — Enter for next link (videos auto-save as MP4)"
+              className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-[12.5px] font-mono leading-snug resize-none overflow-y-auto"
+            />
+            {quickLinks.trim().length > 0 && (
+              <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 px-0.5">
+                <span>
+                  {parsedQuickLinks.valid.length > 0 ? (
+                    <>
+                      <strong className="text-blue-600 dark:text-blue-400">
+                        {parsedQuickLinks.valid.length} link{parsedQuickLinks.valid.length === 1 ? '' : 's'} ready
+                      </strong>
+                      <span> · Videos save as MP4, other files as normal</span>
+                    </>
+                  ) : (
+                    <span className="text-amber-600 dark:text-amber-400">Paste full http://, https://, ftp://, or magnet: links</span>
+                  )}
+                  {parsedQuickLinks.invalid > 0 && parsedQuickLinks.valid.length > 0 && (
+                    <span className="text-amber-600 dark:text-amber-400"> · {parsedQuickLinks.invalid} invalid ignored</span>
+                  )}
+                </span>
+                <span className="hidden sm:inline text-slate-400">Enter = next link · Ctrl+Enter = add</span>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleQuickPaste()}
+            title="Paste link(s) from clipboard on a new line"
+            className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium cursor-pointer shrink-0"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Paste</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="btn-quick-add-queue"
+            disabled={quickSubmitting || parsedQuickLinks.valid.length === 0}
+            onClick={() => void handleQuickAddToQueue()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-xs disabled:opacity-45 transition-colors cursor-pointer shrink-0"
+          >
+            {quickSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ListPlus className="w-3.5 h-3.5" />}
+            <span>
+              {parsedQuickLinks.valid.length > 1 ? `Add ${parsedQuickLinks.valid.length} to Queue` : 'Add to Queue'}
+            </span>
+          </button>
+        </div>
+      </div>
+
       {filtered.length === 0 ? (
         <div
           data-testid="empty-downloads-state"
@@ -307,10 +482,10 @@ export const DownloadsView: React.FC = () => {
             <thead className="sticky top-0 z-10 bg-slate-50/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               <tr>
                 <th className="py-2 pl-4 pr-2">File</th>
-                <th className="py-2 px-2 w-[84px]">Size</th>
-                <th className="py-2 px-2 w-[132px]">Progress</th>
-                <th className="py-2 px-2 w-[96px]">Speed / ETA</th>
-                <th className="py-2 px-2 w-[108px]">Status</th>
+                <th className="py-2 px-2 w-[96px]">Size</th>
+                <th className="py-2 px-2 w-[144px]">Progress</th>
+                <th className="py-2 px-2 w-[104px]">Speed / ETA</th>
+                <th className="py-2 px-2 w-[116px]">Status</th>
                 <th className="py-2 pl-2 pr-4 w-[156px] text-right">Actions</th>
               </tr>
             </thead>
@@ -322,6 +497,7 @@ export const DownloadsView: React.FC = () => {
                     key={job.id}
                     data-testid={`download-row-${job.id}`}
                     onClick={() => setSelectedJobId(job.id)}
+                    onDoubleClick={() => void window.novafetch.popup.openJobProgress(job.id)}
                     className={`transition-colors cursor-pointer ${
                       selected
                         ? 'bg-blue-50/80 dark:bg-blue-950/35'
@@ -353,32 +529,61 @@ export const DownloadsView: React.FC = () => {
                       </div>
                     </td>
                     <td className="py-2.5 px-2 text-xs text-slate-600 dark:text-slate-300 tabular-nums truncate">
-                      {job.totalBytes ? formatBytes(job.totalBytes) : formatBytes(job.downloadedBytes)}
+                      {job.state === 'downloading' && job.downloadedBytes > 0 && job.totalBytes ? (
+                        <div>
+                          <div className="font-medium text-slate-800 dark:text-slate-100">{formatBytes(job.downloadedBytes)}</div>
+                          <div className="text-[10.5px] text-slate-400">/ {formatBytes(job.totalBytes)}</div>
+                        </div>
+                      ) : job.totalBytes ? (
+                        formatBytes(job.totalBytes)
+                      ) : job.downloadedBytes > 0 ? (
+                        formatBytes(job.downloadedBytes)
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
                     </td>
                     <td className="py-2.5 px-2">
                       <div className="flex items-center gap-2">
-                        <div className="flex-1 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                          <div
-                            className={`h-full rounded-full transition-all duration-200 ${
-                              job.state === 'completed'
-                                ? 'bg-emerald-500'
-                                : job.state === 'failed' || job.state === 'unsupported'
-                                  ? 'bg-red-500'
-                                  : job.state === 'paused' || job.state === 'interrupted'
-                                    ? 'bg-amber-500'
-                                    : 'bg-blue-600'
-                            }`}
-                            style={{ width: `${Math.min(100, Math.max(0, job.progress))}%` }}
-                          />
+                        <div className="relative flex-1 h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                          {isRowIndeterminate(job) ? (
+                            <div
+                              key="row-indeterminate"
+                              className="nf-indeterminate-bar h-full rounded-full bg-gradient-to-r from-blue-500 via-sky-400 to-blue-600"
+                            />
+                          ) : (
+                            <div
+                              key="row-determinate"
+                              className={`h-full rounded-full transition-[width] duration-150 ${
+                                job.state === 'completed'
+                                  ? 'bg-emerald-500'
+                                  : job.state === 'failed' || job.state === 'unsupported'
+                                    ? 'bg-red-500'
+                                    : job.state === 'paused' || job.state === 'interrupted'
+                                      ? 'bg-amber-500'
+                                      : 'bg-blue-600'
+                              }`}
+                              style={{ width: `${job.state === 'completed' ? 100 : Math.min(100, Math.max(0, job.progress))}%` }}
+                            />
+                          )}
                         </div>
-                        <span className="text-[11px] text-slate-600 dark:text-slate-400 tabular-nums w-10 text-right">
-                          {job.progress.toFixed(0)}%
+                        <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300 tabular-nums w-11 text-right">
+                          {job.state === 'completed'
+                            ? '100%'
+                            : job.state === 'downloading' || job.state === 'merging'
+                              ? `${job.progress.toFixed(1)}%`
+                              : `${job.progress.toFixed(0)}%`}
                         </span>
                       </div>
                     </td>
                     <td className="py-2.5 px-2 text-xs tabular-nums">
-                      <div className="text-slate-700 dark:text-slate-200">
-                        {job.speedBps > 0 ? formatSpeed(job.speedBps) : '—'}
+                      <div
+                        className={
+                          job.speedBps > 0
+                            ? 'font-semibold text-blue-600 dark:text-blue-400'
+                            : 'text-slate-500 dark:text-slate-400 text-[11px]'
+                        }
+                      >
+                        {getRowSpeedLabel(job)}
                       </div>
                       <div className="text-[11px] text-slate-400">
                         {job.etaSec !== null && job.state === 'downloading' ? formatEta(job.etaSec) : ''}
@@ -421,18 +626,35 @@ export const DownloadsView: React.FC = () => {
                 <StateBadge state={job.state} />
               </div>
 
-              <div className="mt-3 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                <div
-                  className="h-full bg-blue-600 rounded-full"
-                  style={{ width: `${Math.min(100, Math.max(0, job.progress))}%` }}
-                />
+              <div className="relative mt-3 h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                {isRowIndeterminate(job) ? (
+                  <div
+                    key="card-indeterminate"
+                    className="nf-indeterminate-bar h-full rounded-full bg-gradient-to-r from-blue-500 via-sky-400 to-blue-600"
+                  />
+                ) : (
+                  <div
+                    key="card-determinate"
+                    className={`h-full rounded-full transition-[width] duration-150 ${
+                      job.state === 'completed'
+                        ? 'bg-emerald-500'
+                        : job.state === 'failed' || job.state === 'unsupported'
+                          ? 'bg-red-500'
+                          : 'bg-blue-600'
+                    }`}
+                    style={{ width: `${job.state === 'completed' ? 100 : Math.min(100, Math.max(0, job.progress))}%` }}
+                  />
+                )}
               </div>
 
               <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                 <span>
                   {formatBytes(job.downloadedBytes)} / {formatBytes(job.totalBytes)} ({job.progress.toFixed(1)}%)
                 </span>
-                <span>{job.speedBps > 0 ? formatSpeed(job.speedBps) : formatEta(job.etaSec)}</span>
+                <span className={job.speedBps > 0 ? 'font-semibold text-blue-600 dark:text-blue-400' : ''}>
+                  {getRowSpeedLabel(job)}
+                  {job.etaSec !== null && job.state === 'downloading' ? ` · ${formatEta(job.etaSec)}` : ''}
+                </span>
               </div>
 
               <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">

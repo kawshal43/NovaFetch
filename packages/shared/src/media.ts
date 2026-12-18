@@ -25,7 +25,7 @@ export type AudioCodec = (typeof AUDIO_CODECS)[number];
 
 export type ConversionMode = 'original' | 'smart' | 'custom';
 export type HardwareAccelPreference = 'auto' | 'hardware' | 'software';
-export type GpuVendor = 'nvidia' | 'intel' | 'amd' | 'cpu';
+export type GpuVendor = 'nvidia' | 'intel' | 'amd' | 'apple' | 'cpu';
 
 export interface EncoderCapability {
   ffmpegName: string;

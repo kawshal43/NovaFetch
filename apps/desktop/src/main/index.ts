@@ -4,10 +4,11 @@ import path from 'node:path';
 import { app, BrowserWindow, clipboard, Notification, session } from 'electron';
 import { APP_BRANDING, validateDownloadUrl } from '@novafetch/shared';
 import { NovaFetchDatabase, NovaFetchRepository } from '@novafetch/database';
-import { DownloadController, DownloadScheduler, resolveEnginePaths } from '@novafetch/download-core';
+import { DownloadController, DownloadScheduler, getPlatformEnginesSubdir, resolveEnginePaths } from '@novafetch/download-core';
+import { DownloadPopupManager } from './download-popup-manager.js';
 import { registerIpcHandlers } from './ipc-handlers.js';
 import { RotatingLogger } from './logger.js';
-import { getNativeMessagingRegistrationStatus, registerNativeMessagingHost } from './native-messaging-registry.js';
+import { registerNativeMessagingHost } from './native-messaging-registry.js';
 import { SecureNamedPipeServer } from './pipe-server.js';
 import { NovaFetchTray } from './tray.js';
 
@@ -63,26 +64,74 @@ function loadBundledExtensionIds(resourceRoot: string): string[] {
 }
 
 let mainWindow: BrowserWindow | null = null;
+let popupManager: DownloadPopupManager | null = null;
 let tray: NovaFetchTray | null = null;
 let isQuitting = false;
 let clipboardTimer: NodeJS.Timeout | null = null;
 let lastClipboardText = '';
+
+function broadcastToWindows(channel: string, payload: unknown): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send(channel, payload);
+    }
+  }
+}
+
+function handleExternalArgv(argv: string[], controller?: DownloadController): void {
+  for (const arg of argv) {
+    if (typeof arg !== 'string') continue;
+    const trimmed = arg.trim();
+    if (trimmed.toLowerCase().startsWith('magnet:?') && popupManager) {
+      popupManager.openSinglePopup({ url: trimmed, origin: 'desktop' });
+      return;
+    }
+    if (trimmed.toLowerCase().endsWith('.torrent') && fs.existsSync(trimmed) && controller) {
+      void controller.enqueueLocalTorrentFile(trimmed);
+      return;
+    }
+  }
+}
 
 // Ensure single instance unless running isolated E2E test profile
 const gotLock = TEST_USER_DATA_DIR ? true : app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, argv) => {
+    const handledLink = argv.some((a) => a.toLowerCase().startsWith('magnet:?'));
+    if (handledLink) {
+      handleExternalArgv(argv);
+      return;
+    }
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+      if (argv.includes('--show-add-to-chrome')) {
+        mainWindow.webContents.send('event:openAddToChrome');
+      }
+    }
+  });
+
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    if (url.toLowerCase().startsWith('magnet:?') && popupManager) {
+      popupManager.openSinglePopup({ url, origin: 'desktop' });
+    }
+  });
+
+  app.on('activate', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
       mainWindow.focus();
     }
   });
 
   void app.whenReady().then(async () => {
-    app.setAppUserModelId(APP_BRANDING.appId);
+    if (process.platform === 'win32') {
+      app.setAppUserModelId(APP_BRANDING.appId);
+    }
     const userDataDir = resolveUserDataDir();
     const resourceRoot = resolveResourceRoot();
     const logger = new RotatingLogger(path.join(userDataDir, 'logs'));
@@ -106,9 +155,10 @@ if (!gotLock) {
     const db = new NovaFetchDatabase(dbPath);
     const repo = new NovaFetchRepository(db);
 
+    const engineSubdir = getPlatformEnginesSubdir();
     const enginePaths = resolveEnginePaths({
-      resourcesDir: path.join(resourceRoot, 'engines', 'win-x64'),
-      userOverrideDir: path.join(userDataDir, 'engines', 'win-x64'),
+      resourcesDir: path.join(resourceRoot, 'engines', engineSubdir),
+      userOverrideDir: path.join(userDataDir, 'engines', engineSubdir),
     });
 
     const defaultDlDir =
@@ -137,10 +187,31 @@ if (!gotLock) {
       mainWindow.focus();
     };
 
+    const iconPng = path.join(resourceRoot, 'icons', 'icon.png');
+    const iconIco = path.join(resourceRoot, 'icons', 'icon.ico');
+    const trayIcon = path.join(resourceRoot, 'icons', 'icon-32.png');
+    const windowIcon =
+      process.platform === 'win32'
+        ? (fs.existsSync(iconIco) ? iconIco : fs.existsSync(iconPng) ? iconPng : undefined)
+        : (fs.existsSync(iconPng) ? iconPng : undefined);
+
+    popupManager = new DownloadPopupManager({
+      preloadPath: path.join(__dirname, 'preload.cjs'),
+      devServerUrl: DEV_SERVER_URL,
+      prodHtmlPath: path.join(__dirname, '..', 'dist', 'index.html'),
+      iconPath: windowIcon,
+      controller,
+      onShowMainApp: showMainWindow,
+    });
+
     // Standard per-user IPC descriptor location read by static Rust native host
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    const ipcDescriptorPath = process.env.NOVAFETCH_IPC_DESCRIPTOR
-      || path.join(localAppData, APP_BRANDING.name, 'runtime', 'ipc.json');
+    const defaultIpcDescriptor =
+      process.platform === 'win32'
+        ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), APP_BRANDING.name, 'runtime', 'ipc.json')
+        : process.platform === 'darwin'
+          ? path.join(os.homedir(), 'Library', 'Application Support', APP_BRANDING.name, 'runtime', 'ipc.json')
+          : path.join(os.homedir(), '.local', 'share', APP_BRANDING.name, 'runtime', 'ipc.json');
+    const ipcDescriptorPath = process.env.NOVAFETCH_IPC_DESCRIPTOR || defaultIpcDescriptor;
 
     const pipeServer = new SecureNamedPipeServer({
       descriptorPath: ipcDescriptorPath,
@@ -150,6 +221,8 @@ if (!gotLock) {
       controller,
       logger,
       onOpenApp: showMainWindow,
+      onOpenDownloadDialog: (item) => popupManager!.openSinglePopup(item),
+      onOpenBatchDialog: (items) => popupManager!.openBatchPopup(items),
       onBrowserPing: (extensionId) => {
         mainWindow?.webContents.send('event:browserStatus', {
           connected: true,
@@ -165,27 +238,36 @@ if (!gotLock) {
       logger.error('boot', `Failed to start Named Pipe server: ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    // Auto-register Chrome Native Messaging host for non-portable installs when not yet registered
+    // Auto-register Native Messaging host across Chrome, Edge, Brave, Vivaldi, Opera & Chromium + magnet: protocol
     const getAllowedExtensionIds = () => loadBundledExtensionIds(resourceRoot);
     if (!IS_PORTABLE && !TEST_USER_DATA_DIR && fs.existsSync(enginePaths.nativeHost)) {
-      const reg = getNativeMessagingRegistrationStatus(enginePaths.nativeHost);
       const ids = getAllowedExtensionIds();
-      if (!reg.registered && ids.length > 0) {
+      if (ids.length > 0) {
         try {
           registerNativeMessagingHost({
             manifestDir: path.join(userDataDir, 'native-messaging'),
             hostExePath: enginePaths.nativeHost,
             allowedExtensionIds: ids,
           });
-          logger.info('boot', 'Registered HKCU Native Messaging Host manifest');
+          logger.info('boot', 'Registered Native Messaging Host across installed Chromium browsers');
         } catch (err) {
           logger.warn('boot', `Native host registration skipped: ${err instanceof Error ? err.message : String(err)}`);
         }
+      }
+      try {
+        if (app.isPackaged) {
+          app.setAsDefaultProtocolClient('magnet');
+        } else {
+          app.setAsDefaultProtocolClient('magnet', process.execPath, [path.resolve(__dirname, 'main.cjs')]);
+        }
+      } catch {
+        // Ignore protocol registration restrictions
       }
     }
 
     registerIpcHandlers({
       getWindow: () => mainWindow,
+      popupManager,
       db,
       repo,
       controller,
@@ -193,14 +275,11 @@ if (!gotLock) {
       pipeServer,
       logger,
       userDataDir,
+      resourceRoot,
       isPortable: IS_PORTABLE,
       allowedDevOrigin: DEV_SERVER_URL,
       getAllowedExtensionIds,
     });
-
-    const iconPng = path.join(resourceRoot, 'icons', 'icon.png');
-    const iconIco = path.join(resourceRoot, 'icons', 'icon.ico');
-    const trayIcon = path.join(resourceRoot, 'icons', 'icon-32.png');
 
     mainWindow = new BrowserWindow({
       width: 1280,
@@ -208,7 +287,7 @@ if (!gotLock) {
       minWidth: 1024,
       minHeight: 640,
       title: APP_BRANDING.displayName,
-      icon: fs.existsSync(iconIco) ? iconIco : fs.existsSync(iconPng) ? iconPng : undefined,
+      icon: windowIcon,
       backgroundColor: '#0f172a',
       show: false,
       autoHideMenuBar: true,
@@ -271,12 +350,12 @@ if (!gotLock) {
       tray.create();
     }
 
-    // Forward real-time engine events to renderer
+    // Forward real-time engine events to main window AND all open single/batch download popup windows
     controller.on('job:updated', (job) => {
-      mainWindow?.webContents.send('event:downloadUpdated', job);
+      broadcastToWindows('event:downloadUpdated', job);
     });
     controller.on('job:removed', (jobId) => {
-      mainWindow?.webContents.send('event:downloadRemoved', jobId);
+      broadcastToWindows('event:downloadRemoved', jobId);
     });
     controller.on('job:completed', (job) => {
       const settings = controller.getSettings();
@@ -287,7 +366,7 @@ if (!gotLock) {
           silent: !settings.general.completionSoundEnabled,
         }).show();
       }
-      mainWindow?.webContents.send('event:downloadCompleted', job);
+      broadcastToWindows('event:downloadCompleted', job);
     });
     controller.on('conversion:updated', (cjob) => {
       mainWindow?.webContents.send('event:conversionUpdated', cjob);
@@ -312,10 +391,20 @@ if (!gotLock) {
       }
     }, 1500);
 
+    handleExternalArgv(process.argv, controller);
+
+    if (process.argv.includes('--show-add-to-chrome')) {
+      mainWindow.webContents.once('did-finish-load', () => {
+        mainWindow?.webContents.send('event:openAddToChrome');
+      });
+      mainWindow.webContents.send('event:openAddToChrome');
+    }
+
     app.on('before-quit', async () => {
       isQuitting = true;
       if (clipboardTimer) clearInterval(clipboardTimer);
       scheduler.stop();
+      popupManager?.closeAll();
       tray?.destroy();
       await pipeServer.stop();
       await controller.shutdown();

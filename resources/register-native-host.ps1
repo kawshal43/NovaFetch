@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$InstDir,
-    [Parameter(Mandatory = $true)][string]$LocalAppData
+    [Parameter(Mandatory = $true)][string]$LocalAppData,
+    [switch]$OpenChromeTab
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,4 +29,62 @@ try {
     [System.IO.File]::WriteAllText($sibling, $json, [System.Text.UTF8Encoding]::new($false))
 } catch {
     # Ignore if installation directory is read-only
+}
+
+# Register HKCU Native Messaging Host across all major Chromium browsers
+$browserKeys = @(
+    "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.novafetch.native_host",
+    "HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.novafetch.native_host",
+    "HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.novafetch.native_host",
+    "HKCU\Software\Vivaldi\NativeMessagingHosts\com.novafetch.native_host",
+    "HKCU\Software\Chromium\NativeMessagingHosts\com.novafetch.native_host",
+    "HKCU\Software\Opera Software\Opera Stable\NativeMessagingHosts\com.novafetch.native_host"
+)
+
+foreach ($key in $browserKeys) {
+    try {
+        & reg.exe add $key /ve /t REG_SZ /d $dest /f | Out-Null
+    } catch {
+        # Continue registering remaining browsers
+    }
+}
+
+if ($OpenChromeTab) {
+    try {
+        $extDir = Join-Path $InstDir "resources\chrome-extension"
+        $guideHtml = Join-Path $InstDir "resources\chrome-setup\add-to-chrome.html"
+
+        if (Test-Path $extDir) {
+            try { Set-Clipboard -Value $extDir } catch {}
+        }
+
+        $guideUri = if (Test-Path $guideHtml) {
+            $baseUri = ([System.Uri]$guideHtml).AbsoluteUri
+            "${baseUri}?extPath=$([System.Uri]::EscapeDataString($extDir))"
+        } else {
+            $null
+        }
+
+        $chromeCandidates = @(
+            (Join-Path $env:ProgramFiles "Google\Chrome\Application\chrome.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "Google\Chrome\Application\chrome.exe"),
+            (Join-Path $LocalAppData "Google\Chrome\Application\chrome.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe"),
+            (Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe"),
+            (Join-Path $env:ProgramFiles "BraveSoftware\Brave-Browser\Application\brave.exe")
+        ) | Where-Object { $_ -and (Test-Path $_) }
+
+        $browserExe = $chromeCandidates | Select-Object -First 1
+        if ($browserExe) {
+            $extPageUrl = if ($browserExe -match "msedge\.exe$") { "edge://extensions" } elseif ($browserExe -match "brave\.exe$") { "brave://extensions" } else { "chrome://extensions" }
+            $argList = @()
+            if ($guideUri) { $argList += $guideUri }
+            $argList += $extPageUrl
+            Start-Process -FilePath $browserExe -ArgumentList $argList
+        } elseif ($guideUri) {
+            Start-Process -FilePath $guideUri
+        }
+    } catch {
+        # Never block installer finish if no browser is installed
+    }
 }

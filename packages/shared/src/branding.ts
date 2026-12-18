@@ -17,6 +17,11 @@ export const APP_BRANDING = {
    * For Chrome Web Store release, add the CWS-assigned ID to allowed_origins.
    */
   devExtensionId: 'fihfdnnodmambpgbhjcnhljleejcddha',
+  /**
+   * Optional Chrome Web Store listing URL. When published, set this URL so both
+   * the installer and the in-app "Add to Chrome" tab open the official store listing directly.
+   */
+  chromeWebStoreUrl: '',
 } as const;
 
 export const ALLOWED_URL_SCHEMES = ['http:', 'https:', 'ftp:', 'magnet:'] as const;

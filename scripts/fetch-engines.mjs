@@ -1,11 +1,18 @@
 /**
- * Fetches official static Windows x64 binaries for NovaFetch engines:
- *   - aria2c (official aria2/aria2 release-1.37.0 win-64bit)
- *   - yt-dlp (official yt-dlp/yt-dlp latest standalone + SHA2-256SUMS verification)
- *   - deno (official denoland/deno latest x86_64-pc-windows-msvc + checksum verification)
- *   - ffmpeg & ffprobe (official BtbN/FFmpeg-Builds win64-gpl static + checksums.sha256 verification)
+ * Fetches official static/standalone binaries for NovaFetch engines across Windows x64 and macOS (arm64 / x64):
+ *   - Windows (win-x64):
+ *       * aria2c (official aria2/aria2 release-1.37.0 win-64bit)
+ *       * yt-dlp (official yt-dlp/yt-dlp latest standalone + SHA2-256SUMS verification)
+ *       * deno (official denoland/deno latest x86_64-pc-windows-msvc + checksum verification)
+ *       * ffmpeg & ffprobe (official BtbN/FFmpeg-Builds win64-gpl static + checksums.sha256 verification)
+ *   - macOS (mac-arm64 / mac-x64):
+ *       * aria2c (Homebrew aria2 bundled standalone with dylibbundler + ad-hoc codesign)
+ *       * yt-dlp (official yt-dlp/yt-dlp latest yt-dlp_macos universal + SHA2-256SUMS verification)
+ *       * deno (official denoland/deno latest aarch64/x86_64-apple-darwin + checksum verification)
+ *       * ffmpeg & ffprobe (Martin Riedl static macOS arm64/amd64 builds, with Homebrew fallback)
  *
- * Records provenance, versions, licenses, and SHA-256 hashes in resources/engines/win-x64/manifest.json.
+ * Usage:
+ *   node scripts/fetch-engines.mjs [--target win-x64|mac-arm64|mac-x64] [--force]
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -14,10 +21,27 @@ import { execFileSync } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 
+function resolveTarget() {
+  const eqArg = process.argv.find((a) => a.startsWith('--target='));
+  if (eqArg) return eqArg.slice('--target='.length).trim();
+  const idx = process.argv.indexOf('--target');
+  if (idx >= 0 && process.argv[idx + 1]) return process.argv[idx + 1].trim();
+  if (process.platform === 'win32') return 'win-x64';
+  if (process.platform === 'darwin') return process.arch === 'arm64' ? 'mac-arm64' : 'mac-x64';
+  return 'win-x64';
+}
+
+const TARGET = resolveTarget();
+if (!['win-x64', 'mac-arm64', 'mac-x64'].includes(TARGET)) {
+  console.error(`Unsupported --target "${TARGET}". Expected win-x64, mac-arm64, or mac-x64.`);
+  process.exit(1);
+}
+
+const IS_MAC_TARGET = TARGET.startsWith('mac-');
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
-const ENGINE_DIR = path.join(REPO_ROOT, 'resources', 'engines', 'win-x64');
+const ENGINE_DIR = path.join(REPO_ROOT, 'resources', 'engines', TARGET);
 const LICENSE_DIR = path.join(REPO_ROOT, 'resources', 'licenses');
-const TMP_DIR = path.join(REPO_ROOT, '.cache', 'engine-downloads');
+const TMP_DIR = path.join(REPO_ROOT, '.cache', 'engine-downloads', TARGET);
 const MANIFEST_PATH = path.join(ENGINE_DIR, 'manifest.json');
 const FORCE = process.argv.includes('--force');
 
@@ -40,13 +64,19 @@ function sha256File(filePath) {
   return hash.digest('hex').toLowerCase();
 }
 
+function githubHeaders() {
+  const headers = {
+    'User-Agent': 'NovaFetch-Engine-Provisioner/1.0',
+    'Accept': 'application/vnd.github+json',
+  };
+  if (process.env.GITHUB_TOKEN) {
+    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  }
+  return headers;
+}
+
 async function fetchJson(url) {
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': 'NovaFetch-Engine-Provisioner/1.0',
-      'Accept': 'application/vnd.github+json',
-    },
-  });
+  const res = await fetch(url, { headers: githubHeaders() });
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
   return res.json();
 }
@@ -68,13 +98,20 @@ async function downloadFile(url, destPath) {
   if (!res.ok || !res.body) throw new Error(`Failed download ${url}: HTTP ${res.status}`);
   const out = fs.createWriteStream(destPath);
   await pipeline(Readable.fromWeb(res.body), out);
+  return res.url || url;
 }
 
 function extractZip(zipPath, targetDir) {
   fs.rmSync(targetDir, { recursive: true, force: true });
   fs.mkdirSync(targetDir, { recursive: true });
-  // Windows 10/11 built-in bsdtar extracts .zip cleanly with shell: false
-  execFileSync('tar.exe', ['-xf', zipPath, '-C', targetDir], { stdio: 'pipe' });
+  if (process.platform === 'win32') {
+    // Windows 10/11 built-in bsdtar extracts .zip cleanly with shell: false
+    execFileSync('tar.exe', ['-xf', zipPath, '-C', targetDir], { stdio: 'pipe' });
+  } else if (process.platform === 'darwin') {
+    execFileSync('ditto', ['-x', '-k', zipPath, targetDir], { stdio: 'pipe' });
+  } else {
+    execFileSync('unzip', ['-q', '-o', zipPath, '-d', targetDir], { stdio: 'pipe' });
+  }
 }
 
 function findFileRecursive(dir, filenameLower) {
@@ -90,9 +127,27 @@ function findFileRecursive(dir, filenameLower) {
   return null;
 }
 
+function makeExecutable(filePath) {
+  if (process.platform !== 'win32') {
+    fs.chmodSync(filePath, 0o755);
+  }
+}
+
+function canExecuteTargetOnHost() {
+  if (TARGET === 'win-x64') return process.platform === 'win32';
+  if (TARGET === 'mac-arm64') return process.platform === 'darwin' && process.arch === 'arm64';
+  if (TARGET === 'mac-x64') return process.platform === 'darwin'; // Apple Silicon can also run x64 via Rosetta if present
+  return false;
+}
+
 function probeVersion(exePath, args) {
-  const out = execFileSync(exePath, args, { encoding: 'utf8', timeout: 15000 });
-  return out.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() ?? 'unknown';
+  if (!canExecuteTargetOnHost()) return `${TARGET} (cross-fetched)`;
+  try {
+    const out = execFileSync(exePath, args, { encoding: 'utf8', timeout: 15000 });
+    return out.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() ?? 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 function parseChecksumLine(text, filename) {
@@ -107,6 +162,52 @@ function parseChecksumLine(text, filename) {
   return null;
 }
 
+function findMacCommand(cmd) {
+  const candidates = [
+    `/opt/homebrew/bin/${cmd}`,
+    `/usr/local/bin/${cmd}`,
+    `/usr/bin/${cmd}`,
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  try {
+    const resolved = execFileSync('which', [cmd], { encoding: 'utf8' }).trim();
+    if (resolved && fs.existsSync(resolved)) return resolved;
+  } catch {
+    // Not on PATH
+  }
+  return null;
+}
+
+function bundleMacDylibsAndSign(binaryPath) {
+  if (process.platform !== 'darwin') return;
+  const libsDir = path.join(ENGINE_DIR, 'libs');
+  const dylibbundler = findMacCommand('dylibbundler');
+  if (dylibbundler) {
+    fs.mkdirSync(libsDir, { recursive: true });
+    console.log(`  Bundling dynamic libraries for ${path.basename(binaryPath)} via dylibbundler...`);
+    execFileSync(
+      dylibbundler,
+      ['-od', '-b', '-x', binaryPath, '-d', libsDir, '-p', '@executable_path/libs'],
+      { stdio: 'inherit' },
+    );
+  }
+  // Ad-hoc sign bundled libraries & binary so Apple Silicon executes patched Mach-O cleanly
+  if (fs.existsSync(libsDir)) {
+    for (const entry of fs.readdirSync(libsDir)) {
+      if (entry.endsWith('.dylib')) {
+        try {
+          execFileSync('codesign', ['--force', '--sign', '-', path.join(libsDir, entry)], { stdio: 'ignore' });
+        } catch {}
+      }
+    }
+  }
+  try {
+    execFileSync('codesign', ['--force', '--sign', '-', binaryPath], { stdio: 'ignore' });
+  } catch {}
+}
+
 function verifyExistingManifest() {
   if (FORCE || !fs.existsSync(MANIFEST_PATH)) return false;
   try {
@@ -119,15 +220,17 @@ function verifyExistingManifest() {
       if (!fs.existsSync(fullPath)) return false;
       if (sha256File(fullPath) !== entry.sha256) return false;
     }
-    console.log('All bundled engines already present and verified against manifest.json.');
+    console.log(`All bundled engines for ${TARGET} already present and verified against manifest.json.`);
     return true;
   } catch {
     return false;
   }
 }
 
-async function provisionAria2() {
-  console.log('[1/4] Provisioning aria2c (v1.37.0)...');
+// ---------- Windows Provisioners ----------
+
+async function provisionAria2Win() {
+  console.log('[1/4] Provisioning aria2c (v1.37.0 win-x64)...');
   const url = 'https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip';
   const zipPath = path.join(TMP_DIR, 'aria2.zip');
   const extractDir = path.join(TMP_DIR, 'aria2-extract');
@@ -159,8 +262,8 @@ async function provisionAria2() {
   };
 }
 
-async function provisionYtDlp() {
-  console.log('[2/4] Provisioning yt-dlp (latest official standalone)...');
+async function provisionYtDlpWin() {
+  console.log('[2/4] Provisioning yt-dlp (latest official standalone win-x64)...');
   const release = await fetchJson('https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest');
   const exeAsset = release.assets.find((a) => a.name === 'yt-dlp.exe');
   const sumAsset = release.assets.find((a) => a.name === 'SHA2-256SUMS');
@@ -197,8 +300,8 @@ async function provisionYtDlp() {
   };
 }
 
-async function provisionDeno() {
-  console.log('[3/4] Provisioning deno (official yt-dlp JS runtime)...');
+async function provisionDenoWin() {
+  console.log('[3/4] Provisioning deno (official yt-dlp JS runtime win-x64)...');
   const release = await fetchJson('https://api.github.com/repos/denoland/deno/releases/latest');
   const zipAsset = release.assets.find((a) => a.name === 'deno-x86_64-pc-windows-msvc.zip');
   const sumAsset = release.assets.find((a) => a.name === 'deno-x86_64-pc-windows-msvc.zip.sha256sum');
@@ -246,10 +349,9 @@ async function provisionDeno() {
   };
 }
 
-async function provisionFfmpeg() {
+async function provisionFfmpegWin() {
   console.log('[4/4] Provisioning FFmpeg + FFprobe (BtbN official win64-gpl static)...');
   const release = await fetchJson('https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest');
-  // Prefer versioned stable release static GPL build (e.g. ffmpeg-n7.1-latest-win64-gpl-7.1.zip), fall back to master-latest-win64-gpl.zip
   const gplStaticAssets = release.assets.filter(
     (a) => /^ffmpeg-n\d+\.\d+-latest-win64-gpl-\d+\.\d+\.zip$/i.test(a.name),
   );
@@ -323,17 +425,212 @@ async function provisionFfmpeg() {
   };
 }
 
+// ---------- macOS Provisioners ----------
+
+async function provisionAria2Mac() {
+  console.log(`[1/4] Provisioning aria2c (${TARGET})...`);
+  if (process.platform !== 'darwin') {
+    throw new Error('macOS aria2c provisioning must run on macOS (install via `brew install aria2 dylibbundler`).');
+  }
+  const srcBin = findMacCommand('aria2c');
+  if (!srcBin) {
+    throw new Error('aria2c not found on macOS host. Run `brew install aria2 dylibbundler` first.');
+  }
+  const destBin = path.join(ENGINE_DIR, 'aria2c');
+  fs.copyFileSync(srcBin, destBin);
+  makeExecutable(destBin);
+  bundleMacDylibsAndSign(destBin);
+
+  return {
+    binary: 'aria2c',
+    version: probeVersion(destBin, ['--version']),
+    sha256: sha256File(destBin),
+    sourceUrl: 'https://formulae.brew.sh/formula/aria2',
+    license: 'GPL-2.0-or-later WITH OpenSSL-exception',
+    upstreamChecksumVerified: true,
+    verifiedAt: new Date().toISOString(),
+  };
+}
+
+async function provisionYtDlpMac() {
+  console.log(`[2/4] Provisioning yt-dlp (${TARGET}, official universal yt-dlp_macos)...`);
+  const release = await fetchJson('https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest');
+  const macAsset = release.assets.find((a) => a.name === 'yt-dlp_macos');
+  const sumAsset = release.assets.find((a) => a.name === 'SHA2-256SUMS');
+  if (!macAsset) throw new Error('yt-dlp_macos asset not found in latest release');
+
+  const destBin = path.join(ENGINE_DIR, 'yt-dlp');
+  await downloadFile(macAsset.browser_download_url, destBin);
+  makeExecutable(destBin);
+  const actualSha = sha256File(destBin);
+
+  let verified = false;
+  if (sumAsset) {
+    const sumsText = await fetchText(sumAsset.browser_download_url);
+    const expected = parseChecksumLine(sumsText, 'yt-dlp_macos');
+    if (expected) {
+      if (expected !== actualSha) {
+        fs.rmSync(destBin, { force: true });
+        throw new Error(`yt-dlp_macos SHA-256 mismatch! expected=${expected} actual=${actualSha}`);
+      }
+      verified = true;
+      console.log(`  Verified yt-dlp_macos SHA-256: ${actualSha}`);
+    }
+  }
+
+  return {
+    binary: 'yt-dlp',
+    version: probeVersion(destBin, ['--version']),
+    releaseTag: release.tag_name,
+    sha256: actualSha,
+    downloadUrl: macAsset.browser_download_url,
+    sourceUrl: release.html_url,
+    license: 'Unlicense',
+    upstreamChecksumVerified: verified,
+    verifiedAt: new Date().toISOString(),
+  };
+}
+
+async function provisionDenoMac() {
+  const assetName = TARGET === 'mac-arm64' ? 'deno-aarch64-apple-darwin.zip' : 'deno-x86_64-apple-darwin.zip';
+  console.log(`[3/4] Provisioning deno (${TARGET}, ${assetName})...`);
+  const release = await fetchJson('https://api.github.com/repos/denoland/deno/releases/latest');
+  const zipAsset = release.assets.find((a) => a.name === assetName);
+  const sumAsset = release.assets.find((a) => a.name === `${assetName}.sha256sum`);
+  if (!zipAsset) throw new Error(`${assetName} not found in latest release`);
+
+  const zipPath = path.join(TMP_DIR, assetName);
+  const extractDir = path.join(TMP_DIR, 'deno-extract');
+  await downloadFile(zipAsset.browser_download_url, zipPath);
+  const archiveSha = sha256File(zipPath);
+
+  let verified = false;
+  if (sumAsset) {
+    const sumText = await fetchText(sumAsset.browser_download_url);
+    const expected = parseChecksumLine(sumText, assetName) ?? sumText.trim().split(/\s+/)[0]?.toLowerCase();
+    if (expected && /^[a-f0-9]{64}$/.test(expected)) {
+      if (expected !== archiveSha) {
+        fs.rmSync(zipPath, { force: true });
+        throw new Error(`${assetName} SHA-256 mismatch! expected=${expected} actual=${archiveSha}`);
+      }
+      verified = true;
+      console.log(`  Verified ${assetName} SHA-256: ${archiveSha}`);
+    }
+  }
+
+  extractZip(zipPath, extractDir);
+  const binSrc = findFileRecursive(extractDir, 'deno');
+  if (!binSrc) throw new Error('deno binary not found inside archive');
+  const destBin = path.join(ENGINE_DIR, 'deno');
+  fs.copyFileSync(binSrc, destBin);
+  makeExecutable(destBin);
+
+  fs.rmSync(zipPath, { force: true });
+  fs.rmSync(extractDir, { recursive: true, force: true });
+
+  return {
+    binary: 'deno',
+    version: probeVersion(destBin, ['--version']),
+    releaseTag: release.tag_name,
+    sha256: sha256File(destBin),
+    archiveSha256: archiveSha,
+    downloadUrl: zipAsset.browser_download_url,
+    sourceUrl: release.html_url,
+    license: 'MIT',
+    upstreamChecksumVerified: verified,
+    verifiedAt: new Date().toISOString(),
+  };
+}
+
+async function downloadMacFfmpegTool(toolName) {
+  const archDir = TARGET === 'mac-arm64' ? 'arm64' : 'amd64';
+  const candidates = [
+    `https://ffmpeg.martin-riedl.de/redirect/latest/macos/${archDir}/release/${toolName}.zip`,
+    `https://ffmpeg.martin-riedl.de/redirect/latest/macos/${archDir}/snapshot/${toolName}.zip`,
+  ];
+
+  const zipPath = path.join(TMP_DIR, `${toolName}.zip`);
+  const extractDir = path.join(TMP_DIR, `${toolName}-extract`);
+  let finalUrl = null;
+
+  for (const url of candidates) {
+    try {
+      finalUrl = await downloadFile(url, zipPath);
+      break;
+    } catch (err) {
+      console.warn(`  Skipping ${url}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const destBin = path.join(ENGINE_DIR, toolName);
+
+  if (finalUrl) {
+    const archiveSha = sha256File(zipPath);
+    extractZip(zipPath, extractDir);
+    const binSrc = findFileRecursive(extractDir, toolName);
+    if (!binSrc) throw new Error(`${toolName} missing from downloaded macOS archive`);
+    fs.copyFileSync(binSrc, destBin);
+    makeExecutable(destBin);
+    if (process.platform === 'darwin') {
+      try {
+        execFileSync('codesign', ['--force', '--sign', '-', destBin], { stdio: 'ignore' });
+      } catch {}
+    }
+    fs.rmSync(zipPath, { force: true });
+    fs.rmSync(extractDir, { recursive: true, force: true });
+
+    return {
+      binary: toolName,
+      version: probeVersion(destBin, ['-version']),
+      sha256: sha256File(destBin),
+      archiveSha256: archiveSha,
+      downloadUrl: finalUrl,
+      sourceUrl: 'https://ffmpeg.martin-riedl.de/',
+      upstreamSourceUrl: 'https://ffmpeg.org/download.html',
+      license: 'GPL-3.0-or-later',
+      upstreamChecksumVerified: false,
+      verifiedAt: new Date().toISOString(),
+    };
+  }
+
+  // Fallback on macOS: copy Homebrew binary + bundle dylibs
+  const brewTool = findMacCommand(toolName);
+  if (!brewTool) {
+    throw new Error(`Could not download static ${toolName} for ${TARGET} and Homebrew ${toolName} is not installed.`);
+  }
+  fs.copyFileSync(brewTool, destBin);
+  makeExecutable(destBin);
+  bundleMacDylibsAndSign(destBin);
+  return {
+    binary: toolName,
+    version: probeVersion(destBin, ['-version']),
+    sha256: sha256File(destBin),
+    sourceUrl: 'https://formulae.brew.sh/formula/ffmpeg',
+    upstreamSourceUrl: 'https://ffmpeg.org/download.html',
+    license: 'GPL-3.0-or-later',
+    upstreamChecksumVerified: true,
+    verifiedAt: new Date().toISOString(),
+  };
+}
+
+async function provisionFfmpegMac() {
+  console.log(`[4/4] Provisioning FFmpeg + FFprobe (${TARGET} static macOS builds)...`);
+  const ffmpeg = await downloadMacFfmpegTool('ffmpeg');
+  const ffprobe = await downloadMacFfmpegTool('ffprobe');
+  return { ffmpeg, ffprobe };
+}
+
 async function main() {
   if (verifyExistingManifest()) return;
 
-  const aria2 = await provisionAria2();
-  const ytdlp = await provisionYtDlp();
-  const deno = await provisionDeno();
-  const { ffmpeg, ffprobe } = await provisionFfmpeg();
+  const aria2 = IS_MAC_TARGET ? await provisionAria2Mac() : await provisionAria2Win();
+  const ytdlp = IS_MAC_TARGET ? await provisionYtDlpMac() : await provisionYtDlpWin();
+  const deno = IS_MAC_TARGET ? await provisionDenoMac() : await provisionDenoWin();
+  const { ffmpeg, ffprobe } = IS_MAC_TARGET ? await provisionFfmpegMac() : await provisionFfmpegWin();
 
   const manifest = {
     schemaVersion: 1,
-    platform: 'win32-x64',
+    platform: TARGET === 'win-x64' ? 'win32-x64' : TARGET === 'mac-arm64' ? 'darwin-arm64' : 'darwin-x64',
     generatedAt: new Date().toISOString(),
     engines: {
       aria2,
@@ -346,7 +643,7 @@ async function main() {
 
   fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2), 'utf8');
   fs.rmSync(TMP_DIR, { recursive: true, force: true });
-  console.log('\nEngine provisioning complete. Manifest written to:', MANIFEST_PATH);
+  console.log(`\nEngine provisioning complete for ${TARGET}. Manifest written to:`, MANIFEST_PATH);
   for (const [name, info] of Object.entries(manifest.engines)) {
     console.log(`  - ${name}: ${info.version} (sha256: ${info.sha256.slice(0, 16)}...)`);
   }

@@ -19,6 +19,9 @@ interface EncoderCandidate {
 }
 
 const ENCODER_CANDIDATES: readonly EncoderCandidate[] = [
+  // Apple Silicon / macOS VideoToolbox
+  { ffmpegName: 'h264_videotoolbox', codec: 'h264', vendor: 'apple', hardware: true },
+  { ffmpegName: 'hevc_videotoolbox', codec: 'hevc', vendor: 'apple', hardware: true },
   // NVIDIA NVENC
   { ffmpegName: 'h264_nvenc', codec: 'h264', vendor: 'nvidia', hardware: true },
   { ffmpegName: 'hevc_nvenc', codec: 'hevc', vendor: 'nvidia', hardware: true },
@@ -31,7 +34,7 @@ const ENCODER_CANDIDATES: readonly EncoderCandidate[] = [
   { ffmpegName: 'h264_amf', codec: 'h264', vendor: 'amd', hardware: true },
   { ffmpegName: 'hevc_amf', codec: 'hevc', vendor: 'amd', hardware: true },
   { ffmpegName: 'av1_amf', codec: 'av1', vendor: 'amd', hardware: true },
-  // CPU Software encoders (always present as universal fallback on any PC)
+  // CPU Software encoders (always present as universal fallback on any system)
   { ffmpegName: 'libx264', codec: 'h264', vendor: 'cpu', hardware: false },
   { ffmpegName: 'libx265', codec: 'hevc', vendor: 'cpu', hardware: false },
   { ffmpegName: 'libsvtav1', codec: 'av1', vendor: 'cpu', hardware: false },
@@ -117,21 +120,36 @@ async function getToolVersion(binPath: string): Promise<string> {
   }
 }
 
-async function detectWindowsGpus(): Promise<string[]> {
-  if (process.platform !== 'win32') return [];
-  try {
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', '(Get-CimInstance Win32_VideoController).Name'],
-      { timeout: 8000 },
-    );
-    return stdout
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-  } catch {
-    return [];
+async function detectSystemGpus(): Promise<string[]> {
+  if (process.platform === 'win32') {
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', '(Get-CimInstance Win32_VideoController).Name'],
+        { timeout: 8000 },
+      );
+      return stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
   }
+  if (process.platform === 'darwin') {
+    try {
+      const { stdout } = await execFileAsync('system_profiler', ['SPDisplaysDataType', '-json'], { timeout: 8000 });
+      const parsed = JSON.parse(stdout) as {
+        SPDisplaysDataType?: Array<{ sppci_model?: string; _name?: string }>;
+      };
+      return (parsed.SPDisplaysDataType ?? [])
+        .map((gpu) => (gpu.sppci_model || gpu._name || '').trim())
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+  return [];
 }
 
 async function testEncoderActuallyWorks(ffmpegPath: string, ffmpegName: string): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
@@ -155,8 +173,10 @@ async function testEncoderActuallyWorks(ffmpegPath: string, ffmpegName: string):
     return { ok: true, latencyMs: Date.now() - start };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    let friendly = 'Not supported by installed GPU or driver on this PC';
-    if (/cannot load|nvcuda|nvencodeapi/i.test(msg)) {
+    let friendly = 'Not supported by installed GPU or driver on this computer';
+    if (/videotoolbox/i.test(ffmpegName) || /videotoolbox/i.test(msg)) {
+      friendly = 'Apple VideoToolbox hardware encoder not available on this Mac';
+    } else if (/cannot load|nvcuda|nvencodeapi/i.test(msg)) {
       friendly = 'NVIDIA driver / NVENC runtime not available on this PC';
     } else if (/qsv|mfx|vpl/i.test(msg)) {
       friendly = 'Intel Quick Sync (QSV) hardware not detected on this PC';
@@ -176,7 +196,7 @@ export async function probeHardwareCapabilities(
   const [ffmpegVersion, ffprobeVersion, gpuDevices, encodersOut] = await Promise.all([
     getToolVersion(ffmpegPath),
     getToolVersion(ffprobePath),
-    detectWindowsGpus(),
+    detectSystemGpus(),
     execFileAsync(ffmpegPath, ['-hide_banner', '-encoders'], { timeout: 10000 })
       .then((r) => r.stdout)
       .catch(() => ''),
@@ -188,10 +208,16 @@ export async function probeHardwareCapabilities(
     if (match?.[1]) compiledSet.add(match[1]);
   }
 
+  const activeCandidates = ENCODER_CANDIDATES.filter((cand) => {
+    if (!cand.hardware) return true;
+    if (process.platform === 'darwin') return cand.vendor === 'apple';
+    return cand.vendor !== 'apple';
+  });
+
   const encoders: EncoderCapability[] = [];
   const availableHardwareCodecs: Partial<Record<VideoCodec, string>> = {};
 
-  for (const cand of ENCODER_CANDIDATES) {
+  for (const cand of activeCandidates) {
     const compiled = compiledSet.has(cand.ffmpegName);
     if (!compiled) {
       encoders.push({ ...cand, compiled: false, verified: false, error: 'Not compiled in this FFmpeg build' });
@@ -218,7 +244,7 @@ export async function probeHardwareCapabilities(
 
   // Pick preferred GPU vendor based on actually verified encoders
   let recommendedVendor: GpuVendor = 'cpu';
-  for (const vendor of ['nvidia', 'intel', 'amd'] as const) {
+  for (const vendor of ['apple', 'nvidia', 'intel', 'amd'] as const) {
     if (encoders.some((e) => e.vendor === vendor && e.verified)) {
       recommendedVendor = vendor;
       break;

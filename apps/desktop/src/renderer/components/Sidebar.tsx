@@ -15,6 +15,7 @@ import {
   Magnet,
   Music,
   PauseCircle,
+  Puzzle,
   Settings,
   Sliders,
   Stethoscope,
@@ -28,10 +29,13 @@ interface NavItem {
   label: string;
   icon: React.FC<{ className?: string }>;
   badge?: number;
+  pillText?: string;
+  pillTone?: 'success' | 'info';
 }
 
 export const Sidebar: React.FC = () => {
-  const { activeSection, setSection, downloads, conversions } = useAppStore();
+  const { activeSection, setSection, downloads, conversions, statsTick, nativeHostStatus } = useAppStore();
+  const browserConnected = statsTick.browserConnected || Boolean(nativeHostStatus?.browserIpc.connectedRecently);
 
   const counts = {
     all: downloads.length,
@@ -71,6 +75,13 @@ export const Sidebar: React.FC = () => {
     {
       title: 'Workspace',
       items: [
+        {
+          id: 'chrome',
+          label: 'Add to Chrome',
+          icon: Puzzle,
+          pillText: browserConnected ? 'On' : 'Add',
+          pillTone: browserConnected ? 'success' : 'info',
+        },
         { id: 'converter', label: 'Media Converter', icon: Sliders, badge: counts.activeConv },
         { id: 'scheduler', label: 'Scheduler', icon: CalendarClock },
         { id: 'settings', label: 'Settings', icon: Settings },
@@ -126,6 +137,17 @@ export const Sidebar: React.FC = () => {
                         <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-blue-600 dark:text-blue-400' : 'text-slate-500 dark:text-slate-400'}`} />
                         <span className="truncate">{item.label}</span>
                       </span>
+                      {item.pillText && (
+                        <span
+                          className={`text-[10px] px-1.5 py-0.25 rounded-full font-semibold ${
+                            item.pillTone === 'success'
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-blue-600 text-white'
+                          }`}
+                        >
+                          {item.pillText}
+                        </span>
+                      )}
                       {item.badge !== undefined && item.badge > 0 && (
                         <span
                           className={`text-[11px] px-1.5 py-0.25 rounded-full tabular-nums font-semibold ${

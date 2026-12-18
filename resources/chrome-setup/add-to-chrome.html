@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Add NovaFetch to Chrome</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --ok-bg: rgba(16, 185, 129, 0.12);
+      --ok-fg: #047857;
+      --code-bg: #f1f5f9;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #020617;
+        --card: #0f172a;
+        --border: #1e293b;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --accent: #2563eb;
+        --accent-hover: #3b82f6;
+        --ok-bg: rgba(16, 185, 129, 0.16);
+        --ok-fg: #6ee7b7;
+        --code-bg: #020617;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 28px 16px;
+    }
+    .shell {
+      width: 100%;
+      max-width: 760px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px;
+      box-shadow: 0 20px 48px rgba(2, 6, 23, 0.16);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .logo {
+      width: 48px;
+      height: 48px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #2563eb, #1d4ed8);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #ffffff;
+      font-size: 22px;
+      font-weight: 800;
+      flex-shrink: 0;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 8px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--ok-bg);
+      color: var(--ok-fg);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .path-box {
+      margin: 20px 0;
+      padding: 14px;
+      border-radius: 12px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+    }
+    .path-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .path-row {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .path-value {
+      flex: 1;
+      min-width: 220px;
+      font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+      font-size: 12.5px;
+      word-break: break-all;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      user-select: all;
+    }
+    .btn {
+      border: none;
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s, transform 0.08s;
+      white-space: nowrap;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: #ffffff;
+    }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-secondary {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-secondary:hover { background: rgba(148, 163, 184, 0.12); }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 12px;
+      margin: 20px 0;
+    }
+    .step {
+      padding: 14px;
+      border-radius: 12px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+    }
+    .step-num {
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #ffffff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 8px;
+    }
+    .step-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+    .step-desc {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .features {
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .chip {
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+    }
+    .toast {
+      margin-top: 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ok-fg);
+      min-height: 18px;
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <div class="header">
+      <div class="logo">↓</div>
+      <div>
+        <h1>Add NovaFetch Extension to Chrome</h1>
+        <p class="subtitle">Finish connecting your browser in 10 seconds to unlock floating video downloads and default browser handover.</p>
+        <div class="badge">✓ Desktop Native Host Registered</div>
+      </div>
+    </div>
+
+    <div class="path-box">
+      <div class="path-label">Step 1 · Copy Your Installed NovaFetch Extension Folder</div>
+      <div class="path-row">
+        <div id="ext-path" class="path-value">Loading extension path...</div>
+        <button id="btn-copy-path" type="button" class="btn btn-primary">Copy Folder Path</button>
+        <button id="btn-copy-ext-url" type="button" class="btn btn-secondary">Copy chrome://extensions</button>
+      </div>
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    </div>
+
+    <div class="steps">
+      <div class="step">
+        <div class="step-num">1</div>
+        <div class="step-title">Switch to the Extensions Tab</div>
+        <p class="step-desc">We opened <strong>chrome://extensions</strong> in the tab next to this one (or open a new tab and paste <code>chrome://extensions</code>).</p>
+      </div>
+      <div class="step">
+        <div class="step-num">2</div>
+        <div class="step-title">Turn ON Developer Mode</div>
+        <p class="step-desc">Click the <strong>Developer mode</strong> toggle in the top-right corner of Chrome's Extensions page.</p>
+      </div>
+      <div class="step">
+        <div class="step-num">3</div>
+        <div class="step-title">Click "Load unpacked"</div>
+        <p class="step-desc" id="step3-desc">Press <strong>Ctrl + V</strong> in the folder bar to paste the copied path and click <strong>Select Folder</strong>. NovaFetch connects instantly!</p>
+      </div>
+    </div>
+
+    <div class="features">
+      <span class="chip">✓ Floating "NovaFetch MP4 ▾" quality picker</span>
+      <span class="chip">✓ Full YouTube, TikTok, TED, Dailymotion &amp; stock video support</span>
+      <span class="chip">✓ Standalone IDM-style Download Popups</span>
+      <span class="chip">✓ Catches all browser downloads automatically</span>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+      const pasteShortcut = isMac ? 'Cmd + Shift + G, then Cmd + V' : 'Ctrl + V';
+      const step3Desc = document.getElementById('step3-desc');
+      if (isMac && step3Desc) {
+        step3Desc.innerHTML = 'Press <strong>Cmd + Shift + G</strong> in the Finder dialog, press <strong>Cmd + V</strong> to paste the copied path, press Enter, and click <strong>Select</strong>. NovaFetch connects instantly!';
+      }
+
+      const params = new URLSearchParams(window.location.search);
+      let extPath = params.get('extPath') || '';
+      if (!extPath) {
+        // Derive default sibling resources/chrome-extension path when opened directly from resources/chrome-setup/add-to-chrome.html
+        try {
+          if (isMac) {
+            const decoded = decodeURIComponent(window.location.pathname);
+            const setupDir = decoded.replace(/\/[^/]+$/, '');
+            const resourcesDir = setupDir.replace(/\/[^/]+$/, '');
+            extPath = resourcesDir + '/chrome-extension';
+          } else {
+            const decoded = decodeURIComponent(window.location.pathname).replace(/^\/([A-Za-z]:)/, '$1').replace(/\//g, '\\');
+            const setupDir = decoded.replace(/\\[^\\]+$/, '');
+            const resourcesDir = setupDir.replace(/\\[^\\]+$/, '');
+            extPath = resourcesDir + '\\chrome-extension';
+          }
+        } catch {
+          extPath = isMac ? 'resources/chrome-extension' : 'resources\\chrome-extension';
+        }
+      }
+
+      const elPath = document.getElementById('ext-path');
+      const elToast = document.getElementById('toast');
+      elPath.textContent = extPath;
+
+      async function copyText(text, label) {
+        try {
+          await navigator.clipboard.writeText(text);
+          elToast.textContent = '✓ ' + label;
+        } catch {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+          elToast.textContent = '✓ ' + label;
+        }
+      }
+
+      document.getElementById('btn-copy-path').addEventListener('click', function () {
+        copyText(extPath, 'Copied extension folder path! Switch to chrome://extensions → Load unpacked → ' + pasteShortcut + '.');
+      });
+
+      document.getElementById('btn-copy-ext-url').addEventListener('click', function () {
+        copyText('chrome://extensions', 'Copied chrome://extensions — paste it into Chrome address bar and press Enter.');
+      });
+    })();
+  </script>
+</body>
+</html>

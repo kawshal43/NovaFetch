@@ -2,7 +2,7 @@
 name = "novafetch-native-host"
 version = "1.0.0"
 edition = "2021"
-description = "NovaFetch Chrome Native Messaging Host (Static Windows x64)"
+description = "NovaFetch Chrome Native Messaging Host (Windows & macOS)"
 license = "MIT"
 
 [dependencies]

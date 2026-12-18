@@ -81,6 +81,19 @@ const api = {
     registerNativeHost: (extraIds?: string[]) => ipcRenderer.invoke('engines:registerNativeHost', extraIds),
     unregisterNativeHost: () => ipcRenderer.invoke('engines:unregisterNativeHost'),
   },
+  extension: {
+    getInfo: () => ipcRenderer.invoke('extension:getInfo'),
+    openExtensionsPage: (browserId?: string, alsoOpenGuide = false) =>
+      ipcRenderer.invoke('extension:openExtensionsPage', { browserId, alsoOpenGuide }),
+    openFolder: () => ipcRenderer.invoke('extension:openFolder'),
+    openSetupTab: () => ipcRenderer.invoke('extension:openSetupTab'),
+  },
+  popup: {
+    getSession: (popupId: string) => ipcRenderer.invoke('popup:getSession', popupId),
+    close: (popupId: string) => ipcRenderer.invoke('popup:close', popupId),
+    showMainApp: () => ipcRenderer.invoke('popup:showMainApp'),
+    openJobProgress: (jobId: string) => ipcRenderer.invoke('popup:openJobProgress', jobId),
+  },
   events: {
     onDownloadUpdated: (cb: (job: unknown) => void) => subscribe('event:downloadUpdated', cb),
     onDownloadRemoved: (cb: (jobId: unknown) => void) => subscribe('event:downloadRemoved', cb),
@@ -90,6 +103,7 @@ const api = {
     onBrowserStatus: (cb: (status: unknown) => void) => subscribe('event:browserStatus', cb),
     onClipboardUrlDetected: (cb: (url: unknown) => void) => subscribe('event:clipboardUrlDetected', cb),
     onOpenNewDownload: (cb: () => void) => subscribe('event:openNewDownload', () => cb()),
+    onOpenAddToChrome: (cb: () => void) => subscribe('event:openAddToChrome', () => cb()),
   },
 };
 
