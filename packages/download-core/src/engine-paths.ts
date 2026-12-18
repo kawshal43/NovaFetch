@@ -17,15 +17,35 @@ export interface ResolvedEnginePaths {
   nativeHost: string;
 }
 
+export function getPlatformEnginesSubdir(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string {
+  if (platform === 'win32') return 'win-x64';
+  if (platform === 'darwin') return arch === 'arm64' ? 'mac-arm64' : 'mac-x64';
+  return `${platform}-${arch}`;
+}
+
+export function getPlatformExecutableName(
+  baseName: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === 'win32') {
+    return baseName.toLowerCase().endsWith('.exe') ? baseName : `${baseName}.exe`;
+  }
+  return baseName.replace(/\.exe$/i, '');
+}
+
 export function resolveEnginePaths(options: {
   resourcesDir?: string;
   userOverrideDir?: string;
   nativeHostDir?: string;
 }): ResolvedEnginePaths {
   const defaultResources = options.resourcesDir
-    ?? path.resolve(process.cwd(), 'resources', 'engines', 'win-x64');
+    ?? path.resolve(process.cwd(), 'resources', 'engines', getPlatformEnginesSubdir());
 
-  const pick = (filename: string, fallbackDir?: string): string => {
+  const pick = (baseName: string, fallbackDir?: string): string => {
+    const filename = getPlatformExecutableName(baseName);
     if (options.userOverrideDir) {
       const overridePath = path.join(options.userOverrideDir, filename);
       if (fs.existsSync(overridePath)) return overridePath;
@@ -41,12 +61,12 @@ export function resolveEnginePaths(options: {
 
   return {
     enginesDir: defaultResources,
-    aria2: pick('aria2c.exe'),
-    ytDlp: pick('yt-dlp.exe'),
-    deno: pick('deno.exe'),
-    ffmpeg: pick('ffmpeg.exe'),
-    ffprobe: pick('ffprobe.exe'),
-    nativeHost: pick('novafetch-native-host.exe', options.nativeHostDir),
+    aria2: pick('aria2c'),
+    ytDlp: pick('yt-dlp'),
+    deno: pick('deno'),
+    ffmpeg: pick('ffmpeg'),
+    ffprobe: pick('ffprobe'),
+    nativeHost: pick('novafetch-native-host', options.nativeHostDir),
   };
 }
 
@@ -162,6 +182,9 @@ export async function atomicReplaceEngineBinary(params: {
   if (actualSha !== params.expectedSha256.toLowerCase()) {
     throw new Error(`Engine SHA-256 verification failed: expected ${params.expectedSha256}, got ${actualSha}`);
   }
+  if (process.platform !== 'win32') {
+    fs.chmodSync(params.newTempPath, 0o755);
+  }
   const { stdout } = await execFileAsync(params.newTempPath, params.versionArgs, { timeout: 10000 });
   const version = stdout.split(/\r?\n/)[0]?.trim() ?? 'unknown';
 
@@ -178,6 +201,9 @@ export async function atomicReplaceEngineBinary(params: {
     }
   }
   fs.renameSync(params.newTempPath, targetPath);
+  if (process.platform !== 'win32') {
+    fs.chmodSync(targetPath, 0o755);
+  }
 
   return {
     newPath: targetPath,

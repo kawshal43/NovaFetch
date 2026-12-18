@@ -11,6 +11,8 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
     "analyze_url",
     "enqueue_download",
     "enqueue_batch",
+    "open_download_dialog",
+    "open_batch_dialog",
     "get_job_status",
     "open_app",
     "get_capabilities",

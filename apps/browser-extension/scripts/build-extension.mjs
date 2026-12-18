@@ -52,6 +52,7 @@ function getOrCreateDevPublicKey() {
 }
 
 function createManifest(opts) {
+  const isFullAccess = Boolean(opts.fullAccess);
   const manifest = {
     manifest_version: 3,
     name: 'NovaFetch Download Manager Companion',
@@ -85,14 +86,28 @@ function createManifest(opts) {
       'scripting',
       'webRequest',
     ],
-    optional_host_permissions: ['http://*/*', 'https://*/*'],
-    content_scripts: [
-      {
-        matches: ['http://127.0.0.1/*', 'http://localhost/*'],
-        js: ['content-script.js'],
-        run_at: 'document_idle',
-      },
-    ],
+    ...(isFullAccess
+      ? {
+          host_permissions: ['http://*/*', 'https://*/*'],
+          content_scripts: [
+            {
+              matches: ['http://*/*', 'https://*/*'],
+              js: ['content-script.js'],
+              run_at: 'document_idle',
+              all_frames: true,
+            },
+          ],
+        }
+      : {
+          optional_host_permissions: ['http://*/*', 'https://*/*'],
+          content_scripts: [
+            {
+              matches: ['http://127.0.0.1/*', 'http://localhost/*'],
+              js: ['content-script.js'],
+              run_at: 'document_idle',
+            },
+          ],
+        }),
     incognito: 'not_allowed',
   };
 
@@ -151,11 +166,15 @@ async function zipDirectory(sourceDir, outZip) {
 async function main() {
   const devKey = getOrCreateDevPublicKey();
 
-  // 1. Unpacked Developer Build (fixed deterministic Extension ID for instant Native Messaging)
-  await bundleInto(unpackedDevDir, true);
+  // 1. Unpacked Full-Access Local Build (fixed Extension ID, all-sites host permissions, YouTube & all video sites enabled)
+  await bundleInto(unpackedDevDir, false);
   fs.writeFileSync(
     path.join(unpackedDevDir, 'manifest.json'),
-    JSON.stringify(createManifest({ includeDevKey: true, devPublicKeyBase64: devKey.publicKeyBase64 }), null, 2),
+    JSON.stringify(
+      createManifest({ includeDevKey: true, devPublicKeyBase64: devKey.publicKeyBase64, fullAccess: true }),
+      null,
+      2,
+    ),
     'utf8',
   );
 
@@ -163,11 +182,11 @@ async function main() {
   fs.writeFileSync(path.join(repoRoot, 'resources', 'extension-id.txt'), `${devKey.extensionId}\n`, 'utf8');
   fs.writeFileSync(path.join(extRoot, 'dev-extension-id.txt'), `${devKey.extensionId}\n`, 'utf8');
 
-  // 2. Chrome Web Store Compliant ZIP (no "key", YouTube excluded)
+  // 2. Chrome Web Store Compliant ZIP (no "key", optional host permissions, YouTube excluded per CWS policies)
   await bundleInto(storeStagingDir, true);
   fs.writeFileSync(
     path.join(storeStagingDir, 'manifest.json'),
-    JSON.stringify(createManifest({ includeDevKey: false }), null, 2),
+    JSON.stringify(createManifest({ includeDevKey: false, fullAccess: false }), null, 2),
     'utf8',
   );
   await zipDirectory(storeStagingDir, storeZipPath);

@@ -26,14 +26,17 @@ async function main() {
 
   let app = null;
   try {
+    const launchEnv = {
+      ...process.env,
+      NOVAFETCH_TEST_USER_DATA: userDataDir,
+      NOVAFETCH_TEST_DOWNLOAD_DIR: downloadDir,
+      NOVAFETCH_IPC_DESCRIPTOR: path.join(userDataDir, 'ipc.json'),
+    };
+    delete launchEnv.ELECTRON_RUN_AS_NODE;
+
     app = await electron.launch({
       executablePath: PACKAGED_EXE,
-      env: {
-        ...process.env,
-        NOVAFETCH_TEST_USER_DATA: userDataDir,
-        NOVAFETCH_TEST_DOWNLOAD_DIR: downloadDir,
-        NOVAFETCH_IPC_DESCRIPTOR: path.join(userDataDir, 'ipc.json'),
-      },
+      env: launchEnv,
     });
 
     const page = await app.firstWindow();

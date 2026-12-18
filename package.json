@@ -2,7 +2,7 @@
   "name": "novafetch-monorepo",
   "version": "1.0.0",
   "private": true,
-  "description": "NovaFetch Universal Windows Download Manager and Media Studio",
+  "description": "NovaFetch Universal Download Manager and Media Studio (Windows & macOS)",
   "license": "MIT",
   "type": "module",
   "workspaces": [
@@ -11,6 +11,7 @@
     "apps/browser-extension"
   ],
   "scripts": {
+    "postinstall": "node node_modules/electron/install.js",
     "generate:icons": "node scripts/generate-icons.mjs",
     "fetch:engines": "node scripts/fetch-engines.mjs",
     "dev": "npm --workspace @novafetch/desktop run dev",
@@ -18,14 +19,17 @@
     "build": "npm run build:packages && npm --workspace @novafetch/desktop run build",
     "build:extension": "npm --workspace @novafetch/shared run build && npm --workspace @novafetch/browser-extension run build",
     "build:native-host": "powershell -ExecutionPolicy Bypass -File scripts/build-native-host.ps1",
+    "build:native-host:mac": "bash scripts/build-native-host.sh",
     "test:unit": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
     "test:native-host": "powershell -ExecutionPolicy Bypass -File scripts/test-native-host.ps1",
+    "test:native-host:unix": "cargo test --manifest-path apps/native-host/Cargo.toml",
     "test:e2e": "playwright test --config playwright.config.ts",
     "test": "npm run test:unit && npm run test:native-host && npm run test:integration",
     "typecheck": "npm --workspace @novafetch/shared run typecheck && npm --workspace @novafetch/database run typecheck && npm --workspace @novafetch/media-core run typecheck && npm --workspace @novafetch/download-core run typecheck && npm --workspace @novafetch/desktop run typecheck && npm --workspace @novafetch/browser-extension run typecheck",
     "lint": "eslint \"packages/*/src/**/*.{ts,tsx}\" \"apps/*/src/**/*.{ts,tsx}\"",
     "package:win": "powershell -ExecutionPolicy Bypass -File scripts/package-win.ps1",
+    "package:mac": "bash scripts/package-mac.sh",
     "release:all": "powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1"
   },
   "devDependencies": {

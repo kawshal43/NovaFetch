@@ -159,6 +159,7 @@ export class DownloadController extends EventEmitter {
     rawUrl: string,
     headers?: { referer?: string; userAgent?: string },
     forceEngine?: 'auto' | 'aria2' | 'yt-dlp',
+    allowPlaylist = true,
   ): Promise<AnalyzedSource> {
     const settings = this.getSettings();
     return resolveDownloadSource(rawUrl, {
@@ -166,6 +167,7 @@ export class DownloadController extends EventEmitter {
       headers,
       proxyUrl: settings.downloads.proxyMode === 'manual' && settings.downloads.proxyUrl ? settings.downloads.proxyUrl : undefined,
       forceEngine: forceEngine ?? 'auto',
+      allowPlaylist,
     });
   }
 
@@ -234,11 +236,114 @@ export class DownloadController extends EventEmitter {
       return activeDup;
     }
 
+    // Fast instant-queue path: insert immediately and resolve real title/format/engine in background during 'connecting'
+    if (req.deferAnalysis) {
+      const inferred = inferSourceKindFromUrl(urlCheck.normalized);
+      const site = extractSiteLabel(urlCheck.normalized);
+      const isLikelyVideo = inferred === 'media_website' || inferred === 'hls' || inferred === 'dash';
+      let derivedName = req.filename?.trim() || '';
+      if (!derivedName) {
+        try {
+          const parsedUrl = new URL(urlCheck.normalized);
+          const seg = parsedUrl.pathname.split('/').filter(Boolean).pop();
+          if (seg && !isLikelyVideo) {
+            derivedName = decodeURIComponent(seg);
+          } else if (req.title?.trim()) {
+            derivedName = isLikelyVideo ? `${req.title.trim()}.mp4` : req.title.trim();
+          } else {
+            const vidParam = parsedUrl.searchParams.get('v');
+            derivedName = vidParam ? `${site}-${vidParam}.mp4` : isLikelyVideo ? `${site}-video.mp4` : `${site}-download`;
+          }
+        } catch {
+          derivedName = isLikelyVideo ? 'video.mp4' : 'download.bin';
+        }
+      }
+
+      const jobId = `dl-${crypto.randomUUID().slice(0, 12)}`;
+      const now = new Date().toISOString();
+      const safeBaseName = sanitizeFilename(derivedName);
+      const category =
+        req.category ??
+        (isLikelyVideo ? 'videos' : classifyFileCategory(safeBaseName, undefined, urlCheck.normalized));
+      const saveDir = this.resolveTargetDirectory(req.saveDir, category);
+      fs.mkdirSync(saveDir, { recursive: true });
+      const clamped = clampFilenameForDirectory(saveDir, safeBaseName);
+      const finalName = resolveCollisionFilename(clamped, (cand) => fs.existsSync(path.join(saveDir, cand)));
+      const tempDir = this.resolveTempDirForJob(saveDir, jobId);
+      const engine: 'aria2' | 'yt-dlp' =
+        req.engine === 'aria2' || req.engine === 'yt-dlp' ? req.engine : isLikelyVideo ? 'yt-dlp' : 'aria2';
+
+      const record: DownloadJobRecord = {
+        id: jobId,
+        idempotencyKey: req.idempotencyKey ?? null,
+        url: req.url,
+        normalizedUrl: urlCheck.normalized,
+        site,
+        sourceKind: inferred,
+        engine,
+        engineGid: null,
+        title: req.title?.trim() || finalName,
+        filename: finalName,
+        saveDir,
+        finalPath: null,
+        tempDir,
+        category,
+        mimeType: null,
+        state: 'created',
+        progress: 0,
+        downloadedBytes: 0,
+        totalBytes: null,
+        speedBps: 0,
+        etaSec: null,
+        connections: req.connections ?? settings.downloads.defaultConnections,
+        priority: req.priority,
+        speedLimitBps: req.speedLimitBps ?? settings.downloads.perDownloadSpeedLimitBps,
+        supportsResume: true,
+        etag: null,
+        lastModified: null,
+        retryCount: 0,
+        maxRetries: settings.downloads.maxRetries,
+        errorCode: null,
+        errorMessage: null,
+        thumbnail: null,
+        formatId: req.formatId ?? null,
+        audioFormatId: req.audioFormatId ?? null,
+        conversionJson: req.conversion ? JSON.stringify(req.conversion) : null,
+        headersJson: req.headers ? JSON.stringify(req.headers) : null,
+        expectedHashJson: req.expectedHash ? JSON.stringify(req.expectedHash) : null,
+        metadataJson: JSON.stringify({
+          // Skip redundant yt-dlp JSON analysis when caller already picked a specific format/audio stream
+          needsAnalysis: !(req.engine === 'yt-dlp' && (Boolean(req.formatId) || Boolean(req.audioFormatId))),
+          requestedEngine: req.engine,
+          explicitFilename: Boolean(req.filename?.trim()),
+          explicitSaveDir: Boolean(req.saveDir?.trim()),
+          audioOnly: req.audioOnly,
+          subtitleLanguages: req.subtitleLanguages,
+        }),
+        origin: req.origin,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: null,
+      };
+
+      this.opts.repo.insertDownload(record);
+      const queued = this.opts.repo.transitionDownloadState(jobId, 'queued');
+      const finalRecord = req.startImmediately
+        ? queued
+        : this.opts.repo.transitionDownloadState(jobId, 'paused', {}, 'Added in paused state');
+      this.emit('job:updated', finalRecord);
+      if (finalRecord.state === 'queued') {
+        void this.pumpQueue();
+      }
+      return finalRecord;
+    }
+
     // Resolve source metadata quickly unless caller already pinned direct details
     const analyzed = await this.analyzeUrl(
       urlCheck.normalized,
       req.headers,
       req.engine,
+      false,
     );
 
     const jobId = `dl-${crypto.randomUUID().slice(0, 12)}`;
@@ -315,7 +420,10 @@ export class DownloadController extends EventEmitter {
         durationSec: analyzed.durationSec,
         uploader: analyzed.uploader,
         isLive: analyzed.isLive,
-        audioOnly: req.audioOnly,
+        audioOnly:
+          req.audioOnly ||
+          (analyzed.engine === 'yt-dlp' &&
+            Boolean(analyzed.formats && analyzed.formats.length > 0 && !analyzed.formats.some((f) => f.hasVideo))),
         subtitleLanguages: req.subtitleLanguages,
       }),
       origin: req.origin,
@@ -468,13 +576,118 @@ export class DownloadController extends EventEmitter {
     this.activeDownloads.set(job.id, exec);
 
     try {
-      const current = this.opts.repo.transitionDownloadState(job.id, 'connecting', {
+      let current = this.opts.repo.transitionDownloadState(job.id, 'connecting', {
         errorCode: null,
         errorMessage: null,
       });
       this.emit('job:updated', current);
 
-      const tempDir = current.tempDir || this.resolveTempDirForJob(current.saveDir, current.id);
+      // Perform deferred source resolution (instant-queued links & browser extension video links)
+      const parsedMeta = current.metadataJson
+        ? (JSON.parse(current.metadataJson) as {
+            needsAnalysis?: boolean;
+            requestedEngine?: 'auto' | 'aria2' | 'yt-dlp';
+            explicitFilename?: boolean;
+            explicitSaveDir?: boolean;
+            audioOnly?: boolean;
+            subtitleLanguages?: string[];
+            [k: string]: unknown;
+          })
+        : {};
+
+      if (parsedMeta.needsAnalysis) {
+        const headers = current.headersJson
+          ? (JSON.parse(current.headersJson) as { referer?: string; userAgent?: string })
+          : undefined;
+        const analyzed = await this.analyzeUrl(
+          current.normalizedUrl,
+          headers,
+          parsedMeta.requestedEngine ?? 'auto',
+          false,
+        );
+        if (exec.intent !== 'running') return;
+
+        if (analyzed.unsupportedReason) {
+          const unsup = this.opts.repo.transitionDownloadState(
+            current.id,
+            'unsupported',
+            {
+              errorCode: 'UNSUPPORTED_SOURCE',
+              errorMessage: analyzed.unsupportedReason,
+            },
+            analyzed.unsupportedReason,
+          );
+          this.emit('job:updated', unsup);
+          return;
+        }
+
+        const resolvedEngine: 'aria2' | 'yt-dlp' =
+          parsedMeta.requestedEngine === 'aria2' || parsedMeta.requestedEngine === 'yt-dlp'
+            ? parsedMeta.requestedEngine
+            : analyzed.engine;
+        const resolvedBaseName = sanitizeFilename(
+          parsedMeta.explicitFilename ? current.filename : analyzed.filename || current.filename,
+        );
+        const resolvedCategory = classifyFileCategory(resolvedBaseName, analyzed.mimeType, analyzed.normalizedUrl);
+        const resolvedSaveDir = parsedMeta.explicitSaveDir
+          ? current.saveDir
+          : this.resolveTargetDirectory(undefined, resolvedCategory);
+        fs.mkdirSync(resolvedSaveDir, { recursive: true });
+        const clamped = clampFilenameForDirectory(resolvedSaveDir, resolvedBaseName);
+        const resolvedFinalName = resolveCollisionFilename(clamped, (cand) =>
+          fs.existsSync(path.join(resolvedSaveDir, cand)),
+        );
+
+        const detectedAudioOnly =
+          Boolean(parsedMeta.audioOnly) ||
+          (resolvedEngine === 'yt-dlp' &&
+            Boolean(analyzed.formats && analyzed.formats.length > 0 && !analyzed.formats.some((f) => f.hasVideo)));
+
+        const nextMeta = {
+          ...parsedMeta,
+          needsAnalysis: false,
+          audioOnly: detectedAudioOnly,
+          durationSec: analyzed.durationSec,
+          uploader: analyzed.uploader,
+          isLive: analyzed.isLive,
+        };
+
+        current = this.opts.repo.updateDownloadResolvedInfo(current.id, {
+          normalizedUrl: analyzed.normalizedUrl,
+          site: analyzed.site || current.site,
+          sourceKind: analyzed.sourceKind || current.sourceKind,
+          engine: resolvedEngine,
+          title: analyzed.title || resolvedFinalName,
+          filename: resolvedFinalName,
+          saveDir: resolvedSaveDir,
+          category: resolvedCategory,
+          mimeType: analyzed.mimeType ?? null,
+          totalBytes: analyzed.fileSizeBytes ?? null,
+          supportsResume: analyzed.supportsResume,
+          etag: analyzed.etag ?? null,
+          lastModified: analyzed.lastModified ?? null,
+          thumbnail: analyzed.thumbnail ?? null,
+          metadataJson: JSON.stringify(nextMeta),
+        });
+        exec.engine = current.engine;
+
+        if (analyzed.formats || analyzed.subtitles || analyzed.thumbnail) {
+          this.opts.repo.saveMediaMetadata(current.id, {
+            title: current.title,
+            uploader: analyzed.uploader,
+            durationSec: analyzed.durationSec,
+            thumbnail: analyzed.thumbnail,
+            isLive: analyzed.isLive,
+            isPlaylist: analyzed.isPlaylist,
+            formatsJson: analyzed.formats ? JSON.stringify(analyzed.formats) : null,
+            subtitlesJson: analyzed.subtitles ? JSON.stringify(analyzed.subtitles) : null,
+            audioLanguagesJson: analyzed.audioLanguages ? JSON.stringify(analyzed.audioLanguages) : null,
+          });
+        }
+        this.emit('job:updated', current);
+      }
+
+      const tempDir = this.resolveTempDirForJob(current.saveDir, current.id);
       fs.mkdirSync(tempDir, { recursive: true });
 
       // Validate remote ETag / Last-Modified before resuming existing partial file
@@ -607,7 +820,7 @@ export class DownloadController extends EventEmitter {
       outputBaseName: sanitizeFilename(stem),
       formatId: job.formatId,
       audioFormatId: job.audioFormatId,
-      audioOnly: meta?.audioOnly,
+      audioOnly: Boolean(meta?.audioOnly) || job.category === 'audio',
       subtitleLanguages: meta?.subtitleLanguages,
       speedLimitBps: job.speedLimitBps,
       proxyUrl: settings.downloads.proxyMode === 'manual' && settings.downloads.proxyUrl ? settings.downloads.proxyUrl : undefined,

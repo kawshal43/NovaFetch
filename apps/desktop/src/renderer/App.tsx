@@ -9,6 +9,7 @@ import { DownloadsView } from './components/DownloadsView';
 import { DownloadDetailsDrawer } from './components/DownloadDetailsDrawer';
 import { NewDownloadModal } from './components/NewDownloadModal';
 import { BatchDownloadModal } from './components/BatchDownloadModal';
+import { AddToChromeView } from './components/AddToChromeView';
 import { ConverterView } from './components/ConverterView';
 import { SchedulerView } from './components/SchedulerView';
 import { SettingsView } from './components/SettingsView';
@@ -25,6 +26,7 @@ export const App: React.FC = () => {
     removeDownloadLocal,
     upsertConversion,
     setStatsTick,
+    setSection,
     openNewDownload,
     setBatchModalOpen,
     setSelectedJobId,
@@ -51,6 +53,7 @@ export const App: React.FC = () => {
       window.novafetch.events.onConversionUpdated((cjob) => upsertConversion(cjob)),
       window.novafetch.events.onStatsTick((tick) => setStatsTick(tick)),
       window.novafetch.events.onOpenNewDownload(() => openNewDownload('')),
+      window.novafetch.events.onOpenAddToChrome(() => setSection('chrome')),
       window.novafetch.events.onClipboardUrlDetected((url) => {
         pushToast('info', 'Downloadable URL detected on clipboard', url);
       }),
@@ -103,6 +106,8 @@ export const App: React.FC = () => {
     switch (activeSection) {
       case 'overview':
         return <OverviewView />;
+      case 'chrome':
+        return <AddToChromeView />;
       case 'converter':
         return <ConverterView />;
       case 'scheduler':
@@ -127,6 +132,7 @@ export const App: React.FC = () => {
   const showDetailsDrawer =
     selectedJobId !== null &&
     activeSection !== 'overview' &&
+    activeSection !== 'chrome' &&
     activeSection !== 'converter' &&
     activeSection !== 'scheduler' &&
     activeSection !== 'settings' &&

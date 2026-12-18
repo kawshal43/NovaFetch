@@ -1,6 +1,6 @@
 /**
- * Generates crisp anti-aliased NovaFetch icons (SVG, PNG at multiple sizes, and multi-resolution Windows ICO)
- * using pure Node built-ins (zlib + fs) with supersampled SDF rendering. Zero external dependencies.
+ * Generates crisp anti-aliased NovaFetch icons (SVG, PNG at multiple sizes, multi-resolution Windows ICO,
+ * and macOS ICNS) using pure Node built-ins (zlib + fs) with supersampled SDF rendering. Zero external dependencies.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -90,6 +90,33 @@ function encodeIco(pngEntries) {
     offset += png.length;
   }
   return Buffer.concat([header, ...dirEntries, ...pngEntries.map((e) => e.png)]);
+}
+
+function encodeIcns(pngBySize) {
+  // Modern macOS ICNS container accepts PNG-compressed chunks natively (macOS 10.7+ through macOS 15+)
+  const typeBySize = [
+    [16, 'icp4'],
+    [32, 'icp5'],
+    [64, 'icp6'],
+    [128, 'ic07'],
+    [256, 'ic08'],
+    [512, 'ic09'],
+    [1024, 'ic10'],
+  ];
+  const chunks = [];
+  for (const [size, chunkType] of typeBySize) {
+    const png = pngBySize.get(size);
+    if (!png) continue;
+    const hdr = Buffer.alloc(8);
+    hdr.write(chunkType, 0, 4, 'ascii');
+    hdr.writeUInt32BE(8 + png.length, 4);
+    chunks.push(hdr, png);
+  }
+  const body = Buffer.concat(chunks);
+  const fileHdr = Buffer.alloc(8);
+  fileHdr.write('icns', 0, 4, 'ascii');
+  fileHdr.writeUInt32BE(8 + body.length, 4);
+  return Buffer.concat([fileHdr, body]);
 }
 
 // --- SDF primitives in normalized [0, 1] space ---
@@ -221,21 +248,26 @@ const svg = `<?xml version="1.0" encoding="UTF-8"?>
 `;
 fs.writeFileSync(path.join(ICONS_DIR, 'icon.svg'), svg, 'utf8');
 
-// Generate multi-res PNGs & Windows ICO
-const icoSizes = [16, 24, 32, 48, 64, 128, 256];
+// Generate multi-res PNGs, Windows ICO, and macOS ICNS
+const allSizes = [16, 24, 32, 48, 64, 128, 256, 512, 1024];
+const icoSizeSet = new Set([16, 24, 32, 48, 64, 128, 256]);
 const icoEntries = [];
-for (const size of icoSizes) {
+const pngBySize = new Map();
+for (const size of allSizes) {
   const png = renderIcon(size);
-  icoEntries.push({ size, png });
+  pngBySize.set(size, png);
+  if (icoSizeSet.has(size)) {
+    icoEntries.push({ size, png });
+  }
   fs.writeFileSync(path.join(ICONS_DIR, `icon-${size}.png`), png);
 }
-fs.writeFileSync(path.join(ICONS_DIR, 'icon.png'), icoEntries.find((e) => e.size === 256).png);
+fs.writeFileSync(path.join(ICONS_DIR, 'icon.png'), pngBySize.get(256));
 fs.writeFileSync(path.join(ICONS_DIR, 'icon.ico'), encodeIco(icoEntries));
+fs.writeFileSync(path.join(ICONS_DIR, 'icon.icns'), encodeIcns(pngBySize));
 
 // Copy extension icon sizes (16, 32, 48, 128)
 for (const size of [16, 32, 48, 128]) {
-  const entry = icoEntries.find((e) => e.size === size);
-  fs.writeFileSync(path.join(EXT_ICONS_DIR, `icon-${size}.png`), entry.png);
+  fs.writeFileSync(path.join(EXT_ICONS_DIR, `icon-${size}.png`), pngBySize.get(size));
 }
 
-console.log(`Generated NovaFetch icons in ${ICONS_DIR} and ${EXT_ICONS_DIR}`);
+console.log(`Generated NovaFetch icons (PNG/SVG/ICO/ICNS) in ${ICONS_DIR} and ${EXT_ICONS_DIR}`);

@@ -12,6 +12,7 @@ foreach ($d in $dirs) {
 
 $env:NPM_CONFIG_CACHE = Join-Path $CacheRoot "npm"
 $env:ELECTRON_CACHE = Join-Path $CacheRoot "electron"
+$env:electron_config_cache = $env:ELECTRON_CACHE
 $env:ELECTRON_BUILDER_CACHE = Join-Path $CacheRoot "electron-builder"
 $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $CacheRoot "playwright"
 $env:CARGO_HOME = Join-Path $CacheRoot "cargo"

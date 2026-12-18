@@ -79,11 +79,38 @@ export const DownloadDetailsDrawer: React.FC = () => {
               {formatBytes(job.downloadedBytes)} / {formatBytes(job.totalBytes)} ({job.progress.toFixed(1)}%)
             </span>
           </div>
-          <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-            <div className="h-full bg-blue-600 rounded-full" style={{ width: `${Math.min(100, job.progress)}%` }} />
+          <div className="relative h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+            {job.state === 'connecting' ||
+            job.state === 'merging' ||
+            job.state === 'verifying' ||
+            (job.state === 'downloading' && job.progress <= 0) ? (
+              <div
+                key="drawer-indeterminate"
+                className="nf-indeterminate-bar h-full rounded-full bg-gradient-to-r from-blue-500 via-sky-400 to-blue-600"
+              />
+            ) : (
+              <div
+                key="drawer-determinate"
+                className={`h-full rounded-full transition-[width] duration-150 ${
+                  job.state === 'completed' ? 'bg-emerald-500' : 'bg-blue-600'
+                }`}
+                style={{ width: `${job.state === 'completed' ? 100 : Math.min(100, job.progress)}%` }}
+              />
+            )}
           </div>
           <div className="flex justify-between text-[11px] text-slate-500 tabular-nums">
-            <span>Speed: {formatSpeed(job.speedBps)}</span>
+            <span>
+              Speed:{' '}
+              {job.speedBps > 0
+                ? formatSpeed(job.speedBps)
+                : job.state === 'connecting'
+                  ? 'Connecting...'
+                  : job.state === 'merging'
+                    ? 'Merging...'
+                    : job.state === 'downloading'
+                      ? 'Starting...'
+                      : '0 B/s'}
+            </span>
             <span>ETA: {formatEta(job.etaSec)}</span>
           </div>
           <SpeedSparkline samples={speedSamples} height={58} />

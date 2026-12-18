@@ -95,8 +95,8 @@ export function buildAdaptiveDefaultSettings(defaultDownloadDir?: string): AppSe
     browser: {
       mediaDetectionEnabled: true,
       floatingButtonEnabled: true,
-      downloadInterceptionEnabled: false,
-      interceptionMinSizeBytes: 1048576,
+      downloadInterceptionEnabled: true,
+      interceptionMinSizeBytes: 0,
       excludedSites: [],
     },
     privacy: {
@@ -373,6 +373,47 @@ export class NovaFetchRepository {
 
       return updated;
     });
+  }
+
+  public updateDownloadResolvedInfo(
+    id: string,
+    info: {
+      normalizedUrl: string;
+      site: string;
+      sourceKind: string;
+      engine: 'aria2' | 'yt-dlp';
+      title: string;
+      filename: string;
+      saveDir: string;
+      category: string;
+      mimeType: string | null;
+      totalBytes: number | null;
+      supportsResume: boolean;
+      etag: string | null;
+      lastModified: string | null;
+      thumbnail: string | null;
+      metadataJson: string | null;
+    },
+  ): DownloadJobRecord {
+    const now = new Date().toISOString();
+    this.database.db
+      .prepare(`
+        UPDATE download_jobs SET
+          normalized_url = ?, site = ?, source_kind = ?, engine = ?,
+          title = ?, filename = ?, save_dir = ?, category = ?, mime_type = ?,
+          total_bytes = ?, supports_resume = ?, etag = ?, last_modified = ?,
+          thumbnail = ?, metadata_json = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        info.normalizedUrl, info.site, info.sourceKind, info.engine,
+        info.title, info.filename, info.saveDir, info.category, info.mimeType,
+        info.totalBytes, info.supportsResume ? 1 : 0, info.etag, info.lastModified,
+        info.thumbnail, info.metadataJson, now, id,
+      );
+    const updated = this.getDownload(id);
+    if (!updated) throw new Error(`Download job not found: ${id}`);
+    return updated;
   }
 
   public updateDownloadProgress(

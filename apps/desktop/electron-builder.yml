@@ -13,10 +13,6 @@ files:
   - "!scripts/**"
   - "!**/*.map"
 extraResources:
-  - from: ../../resources/engines/win-x64
-    to: engines/win-x64
-    filter:
-      - "**/*"
   - from: ../../resources/icons
     to: icons
     filter:
@@ -27,8 +23,14 @@ extraResources:
       - "**/*"
   - from: ../../resources/extension-id.txt
     to: extension-id.txt
-  - from: ../../resources/register-native-host.ps1
-    to: register-native-host.ps1
+  - from: ../../release/chrome-extension-unpacked
+    to: chrome-extension
+    filter:
+      - "**/*"
+  - from: ../../resources/chrome-setup
+    to: chrome-setup
+    filter:
+      - "**/*"
 win:
   target:
     - target: nsis
@@ -40,6 +42,14 @@ win:
   icon: ../../resources/icons/icon.ico
   artifactName: "${productName}-${target}-${version}-${arch}.${ext}"
   requestedExecutionLevel: asInvoker
+  extraResources:
+    - from: ../../resources/engines/win-x64
+      to: engines/win-x64
+      filter:
+        - "**/*"
+        - "!com.novafetch.native_host.json"
+    - from: ../../resources/register-native-host.ps1
+      to: register-native-host.ps1
 nsis:
   oneClick: false
   perMachine: false
@@ -54,3 +64,44 @@ nsis:
   artifactName: "NovaFetch-Setup-${version}-${arch}.${ext}"
 portable:
   artifactName: "NovaFetch-Portable-${version}-${arch}.${ext}"
+mac:
+  icon: ../../resources/icons/icon.icns
+  category: public.app-category.utilities
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  artifactName: "NovaFetch-${version}-mac-${arch}.${ext}"
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  protocols:
+    - name: Magnet Link
+      schemes:
+        - magnet
+  extraResources:
+    - from: ../../resources/engines/mac-${arch}
+      to: engines/mac-${arch}
+      filter:
+        - "**/*"
+        - "!com.novafetch.native_host.json"
+dmg:
+  title: "NovaFetch ${version}"
+  icon: ../../resources/icons/icon.icns
+  window:
+    width: 540
+    height: 380
+  contents:
+    - x: 140
+      y: 190
+      type: file
+    - x: 400
+      y: 190
+      type: link
+      path: /Applications

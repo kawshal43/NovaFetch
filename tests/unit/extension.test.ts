@@ -2,37 +2,131 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyMediaUrl,
   deduplicateResources,
+  detectKnownVideoPage,
+  extractFilenameFromUrl,
   isSiteExcluded,
   isYouTubeHost,
+  normalizeVideoPageUrl,
+  sanitizePageTitleFilename,
 } from '../../apps/browser-extension/src/shared/media-detector.js';
 
 describe('Chrome Extension Media Detector & Policy Guards', () => {
-  it('detects direct video, audio, HLS/DASH streams, and downloadable archives', () => {
+  it('detects direct video, audio, HLS/DASH streams, CDN media, and downloadable archives', () => {
     expect(classifyMediaUrl('https://cdn.example.com/movie.mp4')).toEqual({ eligible: true, kind: 'video' });
     expect(classifyMediaUrl('https://cdn.example.com/song.flac')).toEqual({ eligible: true, kind: 'audio' });
     expect(classifyMediaUrl('https://cdn.example.com/master.m3u8')).toEqual({ eligible: true, kind: 'stream' });
     expect(classifyMediaUrl('https://cdn.example.com/manifest.mpd')).toEqual({ eligible: true, kind: 'stream' });
     expect(classifyMediaUrl('https://cdn.example.com/app.zip')).toEqual({ eligible: true, kind: 'file' });
+    // Extensionless CDN <video> stream & Content-Disposition video
+    expect(
+      classifyMediaUrl('https://videocdn.example.net/stream/6457911?token=abc', 'application/octet-stream', false, {
+        defaultKind: 'video',
+      }),
+    ).toEqual({ eligible: true, kind: 'video' });
+    expect(
+      classifyMediaUrl('https://cdn.example.net/download?id=42', 'application/octet-stream', false, {
+        contentDisposition: 'attachment; filename="clip.mp4"',
+      }),
+    ).toEqual({ eligible: true, kind: 'video' });
   });
 
-  it('rejects blob URLs, data URLs, streaming segments, and YouTube in CWS-compliant mode', () => {
+  it('detects YouTube, TED, TikTok, SoundCloud & streaming pages while rejecting non-video landing pages', () => {
+    const clean = normalizeVideoPageUrl('https://www.youtube.com/watch?v=3kfkGpk_IG8&list=RD3kfkGpk_IG8&start_radio=1');
+    expect(clean).toBe('https://www.youtube.com/watch?v=3kfkGpk_IG8');
+
+    const yt = detectKnownVideoPage(
+      'https://www.youtube.com/watch?v=3kfkGpk_IG8&list=RD3kfkGpk_IG8&start_radio=1',
+      'CeyMusic Awarjana Ep 08 - YouTube',
+      false,
+    );
+    expect(yt).not.toBeNull();
+    expect(yt?.url).toBe('https://www.youtube.com/watch?v=3kfkGpk_IG8');
+    expect(yt?.filename).toBe('CeyMusic Awarjana Ep 08.mp4');
+    expect(yt?.kind).toBe('video');
+
+    // TED Talk page & SoundCloud track with clean titles
+    const ted = detectKnownVideoPage(
+      'https://www.ted.com/talks/sir_ken_robinson_do_schools_kill_creativity',
+      'Sir Ken Robinson: Do schools kill creativity? | TED Talk',
+      false,
+    );
+    expect(ted?.kind).toBe('video');
+    expect(ted?.filename).toBe('Sir Ken Robinson Do schools kill creativity.mp4');
+
+    const sc = detectKnownVideoPage(
+      'https://soundcloud.com/forss/flickermood',
+      'Stream Flickermood by Forss | Listen online for free on SoundCloud',
+      false,
+    );
+    expect(sc?.kind).toBe('audio');
+    expect(sc?.filename).toBe('Flickermood by Forss.m4a');
+
+    // Reject bare Facebook Watch homepage & SoundCloud reserved pages
+    expect(detectKnownVideoPage('https://www.facebook.com/watch/', 'Facebook video | Facebook', false)).toBeNull();
+    expect(detectKnownVideoPage('https://www.facebook.com/watch/?v=123456', 'Cool Clip', false)?.kind).toBe('video');
+    expect(detectKnownVideoPage('https://soundcloud.com/discover/sets', 'Discover', false)).toBeNull();
+
+    // Still excluded when storeCompliant = true (Chrome Web Store ZIP build)
+    expect(detectKnownVideoPage('https://www.youtube.com/watch?v=3kfkGpk_IG8', 'Test', true)).toBeNull();
+  });
+
+  it('rejects blob URLs, segments, UI sound effects, DoubleClick ad videos, and login background loops', () => {
     expect(classifyMediaUrl('blob:https://example.com/1234-5678').eligible).toBe(false);
     expect(classifyMediaUrl('data:video/mp4;base64,AAAA').eligible).toBe(false);
     expect(classifyMediaUrl('https://cdn.example.com/hls/seg_001.ts').eligible).toBe(false);
     expect(classifyMediaUrl('https://cdn.example.com/dash/chunk-stream0-00001.m4s').eligible).toBe(false);
+    expect(classifyMediaUrl('https://vod-adaptive-ak.vimeocdn.com/avf/segment.mp4?sid=1').eligible).toBe(false);
+    expect(
+      classifyMediaUrl('https://commons.wikimedia.org/w/index.php?title=Special:UserLogin&returnto=File%3ATrailer.ogv', undefined, false)
+        .eligible,
+    ).toBe(false);
+    expect(classifyMediaUrl('https://commons.wikimedia.org/wiki/File:Trailer.ogv', undefined, false).eligible).toBe(false);
+    expect(classifyMediaUrl('https://www.youtube.com/s/search/audio/failure.mp3', 'audio/mpeg', false).eligible).toBe(false);
+    expect(classifyMediaUrl('https://media.magnific.com/search/recording.mp3', 'audio/mpeg', false).eligible).toBe(false);
+    expect(
+      classifyMediaUrl('https://redirector.gvt1.com/videoplayback/id/abc/source/dclk_video_ads/file.mp4', 'video/mp4', false).eligible,
+    ).toBe(false);
+    expect(
+      classifyMediaUrl('https://sf16-website-login.neutral.ttwstatic.com/obj/tiktok_web_login_static/playback1.mp4', 'video/mp4', false)
+        .eligible,
+    ).toBe(false);
+    expect(classifyMediaUrl('https://hls.ted.com/project_masters/1253/index-f9-v1.m3u8', undefined, false).eligible).toBe(false);
     expect(classifyMediaUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ', undefined, true).eligible).toBe(false);
     expect(isYouTubeHost('youtu.be')).toBe(true);
   });
 
-  it('matches site exclusions and deduplicates identical URLs while retaining size metadata', () => {
+  it('replaces generic CDN filenames with clean page titles and strips URL-encoded folder prefixes', () => {
+    expect(
+      extractFilenameFromUrl(
+        'https://videocdn.cdnpk.net/videos/abc/previews/clear/large.mp4?token=123',
+        'Grungy dynamic textured graphics animation design | Free Stock Video Footage',
+        'mp4',
+      ),
+    ).toBe('Grungy dynamic textured graphics animation design.mp4');
+
+    expect(
+      extractFilenameFromUrl(
+        'https://archive.org/serve/BigBuckBunny_124/Content%2Fbig_buck_bunny_720p_surround.mp4',
+        'Big Buck Bunny',
+        'mp4',
+      ),
+    ).toBe('big_buck_bunny_720p_surround.mp4');
+
+    expect(sanitizePageTitleFilename('Dailymotion demo video - video Dailymotion', 'mp4')).toBe('Dailymotion demo video.mp4');
+  });
+
+  it('matches site exclusions, deduplicates identical URLs, and suppresses duplicate YouTube embed entries', () => {
     expect(isSiteExcluded('sub.example.org', ['example.org'])).toBe(true);
     expect(isSiteExcluded('other.org', ['example.org'])).toBe(false);
 
     const deduped = deduplicateResources([
       { id: '1', url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', kind: 'video', source: 'dom', detectedAt: 100 },
       { id: '2', url: 'https://cdn.example.com/a.mp4', filename: 'a.mp4', kind: 'video', sizeBytes: 123456, source: 'network', detectedAt: 200 },
+      { id: '3', url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw', filename: 'Me at the zoo.mp4', kind: 'video', source: 'page', detectedAt: 300 },
+      { id: '4', url: 'https://www.youtube.com/embed/jNQXAC9IVRw', filename: 'Me at the zoo.mp4', kind: 'video', source: 'dom', detectedAt: 301 },
     ]);
-    expect(deduped).toHaveLength(1);
-    expect(deduped[0]?.sizeBytes).toBe(123456);
+    expect(deduped).toHaveLength(2);
+    expect(deduped.some((r) => r.url.includes('/embed/'))).toBe(false);
+    expect(deduped.find((r) => r.url.includes('a.mp4'))?.sizeBytes).toBe(123456);
   });
 });

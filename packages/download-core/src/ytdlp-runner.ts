@@ -49,32 +49,38 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
   fs.mkdirSync(params.tempDir, { recursive: true });
   const outTemplate = path.join(params.tempDir, `${params.outputBaseName}.%(ext)s`);
 
-  let formatSelector = 'bestvideo+bestaudio/best';
+  // Default every video download to MP4 (prefer native MP4+M4A streams, fall back to best + MP4 merge/remux)
+  let formatSelector =
+    'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[ext=mp4]/bestvideo+bestaudio/best';
   if (params.audioOnly) {
     formatSelector = params.audioFormatId || 'bestaudio/best';
   } else if (params.formatId && params.audioFormatId) {
     formatSelector = `${params.formatId}+${params.audioFormatId}/${params.formatId}`;
   } else if (params.formatId) {
-    formatSelector = `${params.formatId}+bestaudio/${params.formatId}`;
+    formatSelector = `${params.formatId}+bestaudio[ext=m4a]/${params.formatId}+bestaudio/${params.formatId}`;
   }
 
   const args: string[] = [
     '--no-playlist',
     '--no-color',
     '--newline',
+    '--progress',
+    '--no-quiet',
+    '--progress-delta', '0.2',
     '--continue',
     '--part',
     '--ffmpeg-location', path.dirname(params.enginePaths.ffmpeg),
     '--js-runtimes', `deno:${params.enginePaths.deno}`,
     '-f', formatSelector,
     '--progress-template',
-    'download:NFPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s',
+    'download:NFPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s',
     '--print', 'after_move:NFFINAL|%(filepath)s',
     '-o', outTemplate,
   ];
 
   if (!params.audioOnly) {
-    args.push('--merge-output-format', 'mp4/mkv');
+    // Remux compatible video containers to MP4 without touching audio-only files (m4a/mp3) or incompatible legacy containers (ogv)
+    args.push('--merge-output-format', 'mp4', '--remux-video', 'mkv>mp4/mov>mp4/flv>mp4/ts>mp4/m4v>mp4/webm>mp4');
   }
   if (params.speedLimitBps && params.speedLimitBps > 0) {
     args.push('--limit-rate', String(params.speedLimitBps));
@@ -115,6 +121,13 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
     let stderrBuf = '';
     let finalFilePath: string | null = null;
     let aborted = false;
+    let completedStreamsBytes = 0;
+    let currentStreamMaxBytes = 0;
+    let lastKnownSpeedBps = 0;
+    let streamCount = 0;
+    const expectsTwoStreams =
+      !params.audioOnly &&
+      (Boolean(params.formatId && params.audioFormatId) || (!params.formatId && formatSelector.includes('+')));
 
     const onAbort = () => {
       aborted = true;
@@ -138,24 +151,61 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
         const statusRaw = parts[1] ?? 'downloading';
         const downloaded = parseNumeric(parts[2]) ?? 0;
         const total = parseNumeric(parts[3]) ?? parseNumeric(parts[4]);
-        const speed = parseNumeric(parts[5]) ?? 0;
+        const parsedSpeed = parseNumeric(parts[5]);
+        if (parsedSpeed !== null && parsedSpeed > 0) {
+          lastKnownSpeedBps = parsedSpeed;
+        }
+        const speed = parsedSpeed !== null && parsedSpeed > 0 ? parsedSpeed : statusRaw === 'downloading' ? lastKnownSpeedBps : 0;
         const eta = parseNumeric(parts[6]);
-        const progress = total && total > 0 ? Math.min(99.5, Math.max(0, (downloaded / total) * 100)) : 0;
+        const fragIdx = parseNumeric(parts[7]);
+        const fragCount = parseNumeric(parts[8]);
+
+        if (downloaded > currentStreamMaxBytes) {
+          currentStreamMaxBytes = downloaded;
+        }
+
+        let streamPct = 0;
+        if (total && total > 0) {
+          streamPct = Math.min(100, Math.max(0, (downloaded / total) * 100));
+        } else if (fragIdx !== null && fragCount !== null && fragCount > 0) {
+          streamPct = Math.min(100, Math.max(0, (fragIdx / fragCount) * 100));
+        }
+
+        // Smoothly map multi-stream video+audio downloads (stream 1 = 0..85%, stream 2 = 85..99%)
+        let overallPct = Math.min(99.5, streamPct);
+        if (expectsTwoStreams) {
+          overallPct = streamCount === 0 ? Math.min(85, streamPct * 0.85) : Math.min(99.5, 85 + streamPct * 0.145);
+        }
+
+        const totalDownloaded = completedStreamsBytes + downloaded;
+        const reportedTotal = total ? completedStreamsBytes + total : null;
+
+        if (statusRaw === 'finished') {
+          completedStreamsBytes += Math.max(downloaded, currentStreamMaxBytes);
+          currentStreamMaxBytes = 0;
+          streamCount++;
+        }
 
         params.onProgress?.({
           status: statusRaw === 'finished' ? 'finished' : 'downloading',
-          downloadedBytes: Math.round(downloaded),
-          totalBytes: total ? Math.round(total) : null,
+          downloadedBytes: Math.round(totalDownloaded),
+          totalBytes: reportedTotal ? Math.round(reportedTotal) : null,
           speedBps: Math.round(speed),
           etaSec: eta !== null ? Math.ceil(eta) : null,
-          progress: Math.round(progress * 10) / 10,
+          progress: Math.round(overallPct * 10) / 10,
         });
       } else if (trimmed.startsWith('NFFINAL|')) {
         finalFilePath = trimmed.slice('NFFINAL|'.length).trim();
-      } else if (trimmed.includes('[Merger]') || trimmed.includes('Merging formats')) {
+      } else if (
+        trimmed.includes('[Merger]') ||
+        trimmed.includes('Merging formats') ||
+        trimmed.includes('[VideoRemuxer]') ||
+        trimmed.includes('[FixupM3u8]') ||
+        trimmed.includes('[FixupM4a]')
+      ) {
         params.onProgress?.({
           status: 'merging',
-          downloadedBytes: 0,
+          downloadedBytes: Math.round(completedStreamsBytes || currentStreamMaxBytes),
           totalBytes: null,
           speedBps: 0,
           etaSec: null,
@@ -175,7 +225,14 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
       const text = chunk.toString('utf8');
       stderrBuf = (stderrBuf + text).slice(-16000);
       for (const l of text.split(/\r?\n/)) {
-        if (l.includes('NFPROG|')) handleLine(l);
+        if (
+          l.includes('NFPROG|') ||
+          l.includes('[Merger]') ||
+          l.includes('[VideoRemuxer]') ||
+          l.includes('Merging formats')
+        ) {
+          handleLine(l);
+        }
       }
     });
 
@@ -194,6 +251,39 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
       }
 
       if (code !== 0) {
+        // If only container remuxing failed (e.g. codec cannot be stream-copied into MP4) and the original downloaded media file exists, recover gracefully
+        if (/VideoRemuxer|Postprocessing:\s*Conversion failed/i.test(stderrBuf)) {
+          const candidates = fs
+            .readdirSync(params.tempDir)
+            .filter((f) => !f.endsWith('.part') && !f.endsWith('.ytdl') && !f.endsWith('.vtt') && !f.endsWith('.srt'))
+            .map((f) => path.join(params.tempDir, f))
+            .filter((p) => {
+              try {
+                const st = fs.statSync(p);
+                if (st.isFile() && st.size === 0) {
+                  fs.unlinkSync(p);
+                  return false;
+                }
+                return st.isFile() && st.size > 0;
+              } catch {
+                return false;
+              }
+            })
+            .sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
+          if (candidates[0]) {
+            const subtitleFiles = fs
+              .readdirSync(params.tempDir)
+              .filter((f) => /\.(vtt|srt|ass|lrc)$/i.test(f))
+              .map((f) => path.join(params.tempDir, f));
+            resolve({
+              outputFilePath: candidates[0],
+              finalSizeBytes: fs.statSync(candidates[0]).size,
+              subtitleFiles,
+            });
+            return;
+          }
+        }
+
         const errLine = stderrBuf
           .split(/\r?\n/)
           .map((l) => l.trim())

@@ -8,10 +8,12 @@ import {
   EnqueueBatchRequestSchema,
   EnqueueDownloadRequestSchema,
   NativeMessageRequestSchema,
+  validateDownloadUrl,
   type NativeMessageResponse,
 } from '@novafetch/shared';
 import type { NovaFetchRepository } from '@novafetch/database';
 import type { DownloadController } from '@novafetch/download-core';
+import type { DownloadPopupItem } from './download-popup-manager.js';
 import type { RotatingLogger } from './logger.js';
 
 export interface PipeServerOptions {
@@ -22,6 +24,8 @@ export interface PipeServerOptions {
   controller: DownloadController;
   logger: RotatingLogger;
   onOpenApp: () => void;
+  onOpenDownloadDialog?: (item: DownloadPopupItem) => { popupId: string };
+  onOpenBatchDialog?: (items: DownloadPopupItem[]) => { popupId: string };
   onBrowserPing?: (extensionId: string) => void;
 }
 
@@ -46,7 +50,10 @@ export class SecureNamedPipeServer {
       .update(`${os.userInfo().username}:${process.pid}:${Date.now()}`)
       .digest('hex')
       .slice(0, 12);
-    this.pipeName = `\\\\.\\pipe\\${APP_BRANDING.pipePrefix}-${userHash}`;
+    this.pipeName =
+      process.platform === 'win32'
+        ? `\\\\.\\pipe\\${APP_BRANDING.pipePrefix}-${userHash}`
+        : path.join(path.dirname(opts.descriptorPath), `${APP_BRANDING.pipePrefix}-${userHash}.sock`);
     this.sessionToken = crypto.randomBytes(32).toString('hex');
   }
 
@@ -79,6 +86,11 @@ export class SecureNamedPipeServer {
     if (this.server) return;
 
     fs.mkdirSync(path.dirname(this.opts.descriptorPath), { recursive: true });
+    if (process.platform !== 'win32' && fs.existsSync(this.pipeName)) {
+      try {
+        fs.unlinkSync(this.pipeName);
+      } catch {}
+    }
 
     this.server = net.createServer((socket) => {
       this.handleConnection(socket);
@@ -91,6 +103,12 @@ export class SecureNamedPipeServer {
         resolve();
       });
     });
+
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(this.pipeName, 0o600);
+      } catch {}
+    }
 
     const descriptor = {
       pipeName: this.pipeName,
@@ -109,6 +127,11 @@ export class SecureNamedPipeServer {
     const srv = this.server;
     this.server = null;
     await new Promise<void>((resolve) => srv.close(() => resolve()));
+    if (process.platform !== 'win32' && fs.existsSync(this.pipeName)) {
+      try {
+        fs.unlinkSync(this.pipeName);
+      } catch {}
+    }
   }
 
   private verifyToken(candidate: string | undefined): boolean {
@@ -122,7 +145,7 @@ export class SecureNamedPipeServer {
 
   private handleConnection(socket: net.Socket): void {
     let buffer = '';
-    socket.setTimeout(30000);
+    socket.setTimeout(45000);
     socket.on('timeout', () => socket.destroy());
     socket.on('error', () => {});
 
@@ -270,7 +293,78 @@ export class SecureNamedPipeServer {
         const url = typeof payload?.url === 'string' ? payload.url : '';
         if (!url) throw new Error('Missing url in analyze_url payload');
         const headers = payload?.headers as { referer?: string; userAgent?: string } | undefined;
-        return this.opts.controller.analyzeUrl(url, headers);
+        // Analyze single video/file quickly (never scrape infinite YouTube Mix playlists from the floating button)
+        return this.opts.controller.analyzeUrl(url, headers, 'auto', false);
+      }
+
+      case 'open_download_dialog': {
+        const rawUrl = typeof payload?.url === 'string' ? payload.url : '';
+        const check = validateDownloadUrl(rawUrl);
+        if (!check.valid || !check.normalized) {
+          throw new Error(check.reason ?? 'Invalid download URL');
+        }
+        const item: DownloadPopupItem = {
+          url: check.normalized,
+          title: typeof payload?.title === 'string' ? payload.title : undefined,
+          filename: typeof payload?.filename === 'string' ? payload.filename : undefined,
+          qualityLabel: typeof payload?.qualityLabel === 'string' ? payload.qualityLabel : undefined,
+          formatId: typeof payload?.formatId === 'string' ? payload.formatId : undefined,
+          audioFormatId: typeof payload?.audioFormatId === 'string' ? payload.audioFormatId : undefined,
+          audioOnly: typeof payload?.audioOnly === 'boolean' ? payload.audioOnly : undefined,
+          fileSizeBytes: typeof payload?.fileSizeBytes === 'number' && Number.isFinite(payload.fileSizeBytes) ? payload.fileSizeBytes : undefined,
+          thumbnail: typeof payload?.thumbnail === 'string' ? payload.thumbnail : undefined,
+          headers: payload?.headers as { referer?: string; userAgent?: string } | undefined,
+          idempotencyKey: idempotencyKey ?? (typeof payload?.idempotencyKey === 'string' ? payload.idempotencyKey : undefined),
+          origin: 'browser-extension',
+        };
+        if (this.opts.onOpenDownloadDialog) {
+          const { popupId } = this.opts.onOpenDownloadDialog(item);
+          return { accepted: true, popupId };
+        }
+        // Headless fallback (e.g. integration test without popup manager)
+        const job = await this.opts.controller.enqueueDownload({
+          url: item.url,
+          title: item.title,
+          filename: item.filename,
+          formatId: item.formatId,
+          audioFormatId: item.audioFormatId,
+          audioOnly: item.audioOnly,
+          headers: item.headers,
+          idempotencyKey: item.idempotencyKey,
+          engine: 'auto',
+          priority: 5,
+          startImmediately: true,
+          deferAnalysis: true,
+          origin: 'browser-extension',
+        });
+        return { accepted: true, jobId: job.id };
+      }
+
+      case 'open_batch_dialog': {
+        const rawItems = Array.isArray(payload?.items) ? (payload.items as Array<Record<string, unknown>>) : [];
+        const validItems: DownloadPopupItem[] = [];
+        for (const raw of rawItems.slice(0, 200)) {
+          const rawUrl = typeof raw.url === 'string' ? raw.url : '';
+          const check = validateDownloadUrl(rawUrl);
+          if (!check.valid || !check.normalized) continue;
+          validItems.push({
+            url: check.normalized,
+            title: typeof raw.title === 'string' ? raw.title : undefined,
+            filename: typeof raw.filename === 'string' ? raw.filename : undefined,
+            qualityLabel: typeof raw.qualityLabel === 'string' ? raw.qualityLabel : undefined,
+            fileSizeBytes: typeof raw.fileSizeBytes === 'number' && Number.isFinite(raw.fileSizeBytes) ? raw.fileSizeBytes : undefined,
+            headers: raw.headers as { referer?: string; userAgent?: string } | undefined,
+            origin: 'browser-extension',
+          });
+        }
+        if (validItems.length === 0) {
+          throw new Error('No valid download URLs in batch request');
+        }
+        if (this.opts.onOpenBatchDialog) {
+          const { popupId } = this.opts.onOpenBatchDialog(validItems);
+          return { accepted: true, popupId, count: validItems.length };
+        }
+        return { accepted: true, count: validItems.length };
       }
 
       case 'enqueue_download': {
@@ -290,7 +384,11 @@ export class SecureNamedPipeServer {
         const batch = EnqueueBatchRequestSchema.parse(payload ?? {});
         const results = [];
         for (const item of batch.items) {
-          const job = await this.opts.controller.enqueueDownload({ ...item, origin: 'browser-extension' });
+          const job = await this.opts.controller.enqueueDownload({
+            ...item,
+            deferAnalysis: item.deferAnalysis ?? true,
+            origin: 'browser-extension',
+          });
           results.push({ jobId: job.id, state: job.state, filename: job.filename, url: job.url });
         }
         return { accepted: true, count: results.length, jobs: results };

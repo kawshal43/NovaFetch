@@ -3,10 +3,10 @@ node_modules/
 .cache/
 *.tsbuildinfo
 
-# Build outputs
+# Build outputs (keep apps/desktop/build/installer.nsh tracked!)
 dist/
 out/
-build/
+/build/
 apps/native-host/target/
 apps/desktop/dist-electron/
 apps/desktop/release-out/
@@ -29,9 +29,15 @@ Thumbs.db
 # Bundled downloaded binaries (fetched via scripts/fetch-engines.mjs; manifest & licenses ARE tracked)
 resources/engines/win-x64/*.exe
 resources/engines/win-x64/*.dll
+resources/engines/win-x64/com.novafetch.native_host.json
+resources/engines/mac-arm64/*
+!resources/engines/mac-arm64/manifest.json
+resources/engines/mac-x64/*
+!resources/engines/mac-x64/manifest.json
 
-# Keep release reports/docs/screenshots/checksums tracked; ignore huge binary installers in git if desired
+# Keep release reports/docs/screenshots/checksums tracked; ignore large binary installers in git
 release/*.exe
+release/*.dmg
 release/*.zip
 release/*.blockmap
 release/chrome-extension-unpacked/

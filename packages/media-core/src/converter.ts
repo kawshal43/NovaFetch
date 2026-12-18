@@ -238,6 +238,17 @@ export function buildFfmpegArgs(params: {
             const qp = String(options.crf ?? 22);
             args.push('-rc', 'cqp', '-qp_i', qp, '-qp_p', qp);
           }
+        } else if (effectiveEnc.endsWith('_videotoolbox')) {
+          if (options.videoBitrateKbps) {
+            args.push('-b:v', `${options.videoBitrateKbps}k`);
+          } else {
+            const crf = options.crf ?? 22;
+            const qv = Math.max(15, Math.min(95, Math.round(100 - crf * 1.6)));
+            args.push('-q:v', String(qv));
+          }
+          if (effectiveEnc === 'hevc_videotoolbox' && (options.outputFormat === 'mp4' || options.outputFormat === 'mov' || options.outputFormat === 'm4v')) {
+            args.push('-tag:v', 'hvc1');
+          }
         }
       } else {
         // Software encoders

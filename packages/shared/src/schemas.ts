@@ -65,6 +65,7 @@ export const EnqueueDownloadRequestSchema = z.object({
     userAgent: z.string().max(512).optional(),
   }).optional(),
   idempotencyKey: z.string().max(128).optional(),
+  deferAnalysis: z.boolean().optional(),
   origin: z.enum(['desktop', 'browser-extension', 'clipboard', 'drag-drop', 'scheduler']).default('desktop'),
 });
 
@@ -128,8 +129,8 @@ export const AppSettingsSchema = z.object({
   browser: z.object({
     mediaDetectionEnabled: z.boolean().default(true),
     floatingButtonEnabled: z.boolean().default(true),
-    downloadInterceptionEnabled: z.boolean().default(false),
-    interceptionMinSizeBytes: z.number().int().min(0).default(1048576),
+    downloadInterceptionEnabled: z.boolean().default(true),
+    interceptionMinSizeBytes: z.number().int().min(0).default(0),
     excludedSites: z.array(z.string()).default([]),
   }),
   privacy: z.object({
@@ -167,6 +168,8 @@ export const NativeMessageCommandSchema = z.enum([
   'analyze_url',
   'enqueue_download',
   'enqueue_batch',
+  'open_download_dialog',
+  'open_batch_dialog',
   'get_job_status',
   'open_app',
   'get_capabilities',

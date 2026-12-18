@@ -58,6 +58,23 @@ export interface NativeHostStatusDto {
   };
 }
 
+export interface InstalledChromiumBrowserDto {
+  id: 'chrome' | 'edge' | 'brave' | 'vivaldi' | 'opera';
+  name: string;
+  exePath: string;
+  extensionsUrl: string;
+}
+
+export interface ExtensionSetupInfoDto {
+  extensionDir: string;
+  extensionExists: boolean;
+  extensionId: string;
+  chromeWebStoreUrl: string;
+  setupGuidePath: string;
+  setupGuideExists: boolean;
+  installedBrowsers: InstalledChromiumBrowserDto[];
+}
+
 export interface AppInfoDto {
   branding: {
     name: string;
@@ -163,6 +180,21 @@ export interface NovaFetchBridge {
     registerNativeHost: (extraIds?: string[]) => Promise<NativeHostStatusDto>;
     unregisterNativeHost: () => Promise<NativeHostStatusDto>;
   };
+  extension: {
+    getInfo: () => Promise<ExtensionSetupInfoDto>;
+    openExtensionsPage: (
+      browserId?: 'chrome' | 'edge' | 'brave' | 'vivaldi' | 'opera',
+      alsoOpenGuide?: boolean,
+    ) => Promise<{ ok: boolean; browserName?: string; openedStore?: boolean; message?: string }>;
+    openFolder: () => Promise<{ ok: boolean; path: string }>;
+    openSetupTab: () => Promise<{ ok: boolean; browserName?: string }>;
+  };
+  popup: {
+    getSession: (popupId: string) => Promise<unknown>;
+    close: (popupId: string) => Promise<{ ok: boolean }>;
+    showMainApp: () => Promise<{ ok: boolean }>;
+    openJobProgress: (jobId: string) => Promise<{ popupId: string }>;
+  };
   events: {
     onDownloadUpdated: (cb: (job: DownloadJobRecord) => void) => () => void;
     onDownloadRemoved: (cb: (jobId: string) => void) => () => void;
@@ -172,6 +204,7 @@ export interface NovaFetchBridge {
     onBrowserStatus: (cb: (status: { connected: boolean; extensionId: string; timestamp: string }) => void) => () => void;
     onClipboardUrlDetected: (cb: (url: string) => void) => () => void;
     onOpenNewDownload: (cb: () => void) => () => void;
+    onOpenAddToChrome: (cb: () => void) => () => void;
   };
 }
 
@@ -198,6 +231,7 @@ export type SidebarSection =
   | 'torrents'
   | 'converter'
   | 'scheduler'
+  | 'chrome'
   | 'settings'
   | 'diagnostics';
 

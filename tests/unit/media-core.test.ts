@@ -143,4 +143,31 @@ describe('Media compatibility matrix & presets', () => {
     expect(args).toContain('+faststart');
     expect(args[args.length - 1]).toBe('C:\\out.mp4');
   });
+
+  it('builds Apple VideoToolbox hardware encoder arguments cleanly for macOS', () => {
+    const args = buildFfmpegArgs({
+      inputPath: '/Users/demo/input.mp4',
+      tempOutputPath: '/Users/demo/out.mp4',
+      options: {
+        mode: 'custom',
+        outputFormat: 'mp4',
+        videoCodec: 'hevc',
+        audioCodec: 'aac',
+        crf: 22,
+        fastStart: true,
+        hardwareAccel: 'hardware',
+        allowCpuFallback: true,
+        keepOriginal: false,
+      },
+      probe: sampleProbe,
+      videoEncoder: 'hevc_videotoolbox',
+      hardwareAccelerated: true,
+      audioEncoder: 'aac',
+    });
+    expect(args).toContain('-c:v');
+    expect(args).toContain('hevc_videotoolbox');
+    expect(args).toContain('-q:v');
+    expect(args).toContain('-tag:v');
+    expect(args).toContain('hvc1');
+  });
 });

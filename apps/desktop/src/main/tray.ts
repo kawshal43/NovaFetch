@@ -17,9 +17,12 @@ export class NovaFetchTray {
 
   public create(): void {
     if (this.tray) return;
-    const icon = fs.existsSync(this.iconPath)
+    let icon = fs.existsSync(this.iconPath)
       ? nativeImage.createFromPath(this.iconPath)
       : nativeImage.createEmpty();
+    if (process.platform === 'darwin' && !icon.isEmpty()) {
+      icon = icon.resize({ width: 18, height: 18 });
+    }
 
     this.tray = new Tray(icon);
     this.tray.setToolTip(APP_BRANDING.displayName);
