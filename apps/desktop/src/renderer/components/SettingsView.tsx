@@ -465,7 +465,7 @@ export const SettingsView: React.FC = () => {
                   checked={settings.browser.downloadInterceptionEnabled}
                   onChange={(e) => void update((d) => { d.browser.downloadInterceptionEnabled = e.target.checked; return d; })}
                 />
-                <span>Opt-in Chrome download handover (only cancels browser download after durable desktop confirmation)</span>
+                <span>Optional: automatically intercept Chrome downloads (off by default — NovaFetch acts as an external downloader via the floating button, popup, or right-click menu)</span>
               </label>
             </div>
 

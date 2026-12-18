@@ -160,7 +160,11 @@ async function bundleInto(outDir, storeCompliant) {
 
 async function zipDirectory(sourceDir, outZip) {
   fs.rmSync(outZip, { force: true });
-  execFileSync('tar.exe', ['-a', '-c', '-f', outZip, '-C', sourceDir, '.'], { stdio: 'pipe' });
+  if (process.platform === 'win32') {
+    execFileSync('tar.exe', ['-a', '-c', '-f', outZip, '-C', sourceDir, '.'], { stdio: 'pipe' });
+  } else {
+    execFileSync('zip', ['-q', '-r', outZip, '.'], { cwd: sourceDir, stdio: 'pipe' });
+  }
 }
 
 async function main() {

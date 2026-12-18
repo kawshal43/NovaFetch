@@ -13,7 +13,7 @@ declare const __NOVAFETCH_STORE_COMPLIANT__: boolean;
 
 const NATIVE_HOST_NAME = 'com.novafetch.native_host';
 const STORE_COMPLIANT = typeof __NOVAFETCH_STORE_COMPLIANT__ === 'boolean' ? __NOVAFETCH_STORE_COMPLIANT__ : true;
-const SETTINGS_VERSION = 2;
+const SETTINGS_VERSION = 3;
 
 interface ExtensionSettings {
   settingsVersion?: number;
@@ -28,12 +28,14 @@ const DEFAULT_SETTINGS: ExtensionSettings = {
   settingsVersion: SETTINGS_VERSION,
   mediaDetectionEnabled: true,
   floatingButtonEnabled: true,
-  // Make NovaFetch the default browser downloader in full-access local build (0-byte threshold = ALL downloads!)
-  downloadInterceptionEnabled: !STORE_COMPLIANT,
+  // External on-demand downloader by default: leave Chrome's built-in downloader untouched unless user opts in
+  downloadInterceptionEnabled: false,
   interceptionMinSizeBytes: 0,
   excludedSites: [],
 };
 
+let settingsLoaded = false;
+let cachedInterceptionEnabled = DEFAULT_SETTINGS.downloadInterceptionEnabled;
 const handledDownloadIds = new Set<number>();
 
 function tabStorageKey(tabId: number): string {
@@ -82,27 +84,36 @@ async function recordTabResources(tabId: number, incoming: DetectedResource[]): 
 async function getSettings(): Promise<ExtensionSettings> {
   const stored = await chrome.storage.local.get('nf_settings');
   const raw = stored.nf_settings as Partial<ExtensionSettings> | undefined;
-  // Auto-upgrade legacy v1 settings in full-access build so default PC downloader interception is active immediately
-  if (!STORE_COMPLIANT && raw && (raw.settingsVersion ?? 1) < SETTINGS_VERSION) {
+  // Upgrade legacy v1/v2 settings so NovaFetch acts as an external downloader by default (never hijacking Chrome downloads)
+  if (raw && (raw.settingsVersion ?? 1) < SETTINGS_VERSION) {
     const migrated: ExtensionSettings = {
       ...DEFAULT_SETTINGS,
       ...raw,
       settingsVersion: SETTINGS_VERSION,
-      downloadInterceptionEnabled: true,
-      interceptionMinSizeBytes: 0,
+      downloadInterceptionEnabled: false,
     };
+    cachedInterceptionEnabled = migrated.downloadInterceptionEnabled;
+    settingsLoaded = true;
     await chrome.storage.local.set({ nf_settings: migrated });
     return migrated;
   }
-  return { ...DEFAULT_SETTINGS, ...raw };
+  const resolved: ExtensionSettings = { ...DEFAULT_SETTINGS, ...raw };
+  cachedInterceptionEnabled = resolved.downloadInterceptionEnabled;
+  settingsLoaded = true;
+  return resolved;
 }
 
 async function saveSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
   const cur = await getSettings();
   const next: ExtensionSettings = { ...cur, ...patch, settingsVersion: SETTINGS_VERSION };
+  cachedInterceptionEnabled = next.downloadInterceptionEnabled;
+  settingsLoaded = true;
   await chrome.storage.local.set({ nf_settings: next });
   return next;
 }
+
+// Hydrate cached settings immediately when service worker wakes up
+void getSettings();
 
 function makeRequestId(): string {
   return `ext-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
@@ -457,30 +468,27 @@ async function scanTabNow(tabId: number): Promise<DetectedResource[]> {
   return getTabResources(tabId);
 }
 
-// --- Universal Default Browser Download Interception (ALL HTTP/HTTPS/FTP downloads go through NovaFetch!) ---
+// --- Optional Opt-In Browser Download Handover (OFF by default; NovaFetch runs as an external downloader) ---
 chrome.downloads.onCreated.addListener((item) => {
+  // Fast path: when opt-in handover is OFF, never pause or touch Chrome's normal downloads
+  if (settingsLoaded && !cachedInterceptionEnabled) return;
   if (handledDownloadIds.has(item.id)) return;
   handledDownloadIds.add(item.id);
   setTimeout(() => handledDownloadIds.delete(item.id), 30000);
 
-  // Fast synchronous guards before any async storage read so fast downloads don't complete before pausing
   if (item.incognito || item.byExtensionId) return;
   const targetUrl = item.finalUrl || item.url;
   if (!targetUrl || !/^(https?|ftp):\/\//i.test(targetUrl)) return;
   if (STORE_COMPLIANT && isYouTubeHost(targetUrl)) return;
 
-  // Pause immediately on tick 0 so even fast small files don't slip past before getSettings() resolves
-  const pausePromise = (async () => {
-    try {
-      await chrome.downloads.pause(item.id);
-      return true;
-    } catch {
-      return false;
-    }
-  })();
+  // Only pause immediately on tick 0 if we already know the user explicitly opted in
+  const prePausePromise =
+    settingsLoaded && cachedInterceptionEnabled
+      ? chrome.downloads.pause(item.id).then(() => true).catch(() => false)
+      : Promise.resolve(false);
 
   void (async () => {
-    const paused = await pausePromise;
+    let paused = await prePausePromise;
     const settings = await getSettings();
 
     const shouldResumeAndSkip = async () => {
@@ -494,6 +502,10 @@ chrome.downloads.onCreated.addListener((item) => {
     if (!settings.downloadInterceptionEnabled) {
       await shouldResumeAndSkip();
       return;
+    }
+
+    if (!paused) {
+      paused = await chrome.downloads.pause(item.id).then(() => true).catch(() => false);
     }
 
     try {
