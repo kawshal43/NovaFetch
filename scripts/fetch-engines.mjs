@@ -428,28 +428,76 @@ async function provisionFfmpegWin() {
 // ---------- macOS Provisioners ----------
 
 async function provisionAria2Mac() {
-  console.log(`[1/4] Provisioning aria2c (${TARGET})...`);
-  if (process.platform !== 'darwin') {
-    throw new Error('macOS aria2c provisioning must run on macOS (install via `brew install aria2 dylibbundler`).');
-  }
-  const srcBin = findMacCommand('aria2c');
-  if (!srcBin) {
-    throw new Error('aria2c not found on macOS host. Run `brew install aria2 dylibbundler` first.');
-  }
+  const archSuffix = TARGET === 'mac-arm64' ? 'arm64' : 'x64';
+  const assetName = `aria2c-1.37.0-macos-${archSuffix}`;
+  console.log(`[1/4] Provisioning aria2c (${TARGET}, static ${assetName})...`);
   const destBin = path.join(ENGINE_DIR, 'aria2c');
-  fs.copyFileSync(srcBin, destBin);
-  makeExecutable(destBin);
-  bundleMacDylibsAndSign(destBin);
 
-  return {
-    binary: 'aria2c',
-    version: probeVersion(destBin, ['--version']),
-    sha256: sha256File(destBin),
-    sourceUrl: 'https://formulae.brew.sh/formula/aria2',
-    license: 'GPL-2.0-or-later WITH OpenSSL-exception',
-    upstreamChecksumVerified: true,
-    verifiedAt: new Date().toISOString(),
-  };
+  try {
+    const release = await fetchJson('https://api.github.com/repos/FerroDownload/aria2-static-builds/releases/latest');
+    const binAsset = release.assets.find((a) => a.name === assetName)
+      ?? release.assets.find((a) => a.name.endsWith(`-macos-${archSuffix}`) && !a.name.endsWith('.sha256'));
+    const sumAsset = binAsset
+      ? release.assets.find((a) => a.name === `${binAsset.name}.sha256`)
+      : null;
+    if (!binAsset) throw new Error(`${assetName} not found in FerroDownload/aria2-static-builds`);
+
+    await downloadFile(binAsset.browser_download_url, destBin);
+    makeExecutable(destBin);
+    const actualSha = sha256File(destBin);
+
+    let verified = false;
+    if (sumAsset) {
+      const sumText = await fetchText(sumAsset.browser_download_url);
+      const expected = parseChecksumLine(sumText, binAsset.name) ?? sumText.trim().split(/\s+/)[0]?.toLowerCase();
+      if (expected && /^[a-f0-9]{64}$/.test(expected)) {
+        if (expected !== actualSha) {
+          fs.rmSync(destBin, { force: true });
+          throw new Error(`${binAsset.name} SHA-256 mismatch! expected=${expected} actual=${actualSha}`);
+        }
+        verified = true;
+        console.log(`  Verified ${binAsset.name} SHA-256: ${actualSha}`);
+      }
+    }
+
+    if (process.platform === 'darwin') {
+      try {
+        execFileSync('codesign', ['--force', '--sign', '-', destBin], { stdio: 'ignore' });
+      } catch {}
+    }
+
+    return {
+      binary: 'aria2c',
+      version: probeVersion(destBin, ['--version']),
+      releaseTag: release.tag_name,
+      sha256: actualSha,
+      downloadUrl: binAsset.browser_download_url,
+      sourceUrl: release.html_url,
+      license: 'GPL-2.0-or-later WITH OpenSSL-exception',
+      upstreamChecksumVerified: verified,
+      verifiedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    console.warn(`  Static macOS aria2c download failed (${err instanceof Error ? err.message : String(err)}); checking Homebrew fallback...`);
+    if (process.platform !== 'darwin') throw err;
+    const srcBin = findMacCommand('aria2c');
+    if (!srcBin) {
+      throw new Error(`Could not download static ${assetName} and Homebrew aria2c is not installed.`);
+    }
+    fs.copyFileSync(srcBin, destBin);
+    makeExecutable(destBin);
+    bundleMacDylibsAndSign(destBin);
+
+    return {
+      binary: 'aria2c',
+      version: probeVersion(destBin, ['--version']),
+      sha256: sha256File(destBin),
+      sourceUrl: 'https://formulae.brew.sh/formula/aria2',
+      license: 'GPL-2.0-or-later WITH OpenSSL-exception',
+      upstreamChecksumVerified: true,
+      verifiedAt: new Date().toISOString(),
+    };
+  }
 }
 
 async function provisionYtDlpMac() {

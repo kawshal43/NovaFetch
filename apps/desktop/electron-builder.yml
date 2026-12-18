@@ -65,7 +65,7 @@ nsis:
 portable:
   artifactName: "NovaFetch-Portable-${version}-${arch}.${ext}"
 mac:
-  icon: ../../resources/icons/icon.icns
+  icon: ../../resources/icons/icon-1024.png
   category: public.app-category.utilities
   hardenedRuntime: true
   gatekeeperAssess: false
@@ -73,14 +73,8 @@ mac:
   entitlementsInherit: build/entitlements.mac.plist
   artifactName: "NovaFetch-${version}-mac-${arch}.${ext}"
   target:
-    - target: dmg
-      arch:
-        - arm64
-        - x64
-    - target: zip
-      arch:
-        - arm64
-        - x64
+    - dmg
+    - zip
   protocols:
     - name: Magnet Link
       schemes:
@@ -93,15 +87,4 @@ mac:
         - "!com.novafetch.native_host.json"
 dmg:
   title: "NovaFetch ${version}"
-  icon: ../../resources/icons/icon.icns
-  window:
-    width: 540
-    height: 380
-  contents:
-    - x: 140
-      y: 190
-      type: file
-    - x: 400
-      y: 190
-      type: link
-      path: /Applications
+  artifactName: "NovaFetch-${version}-mac-${arch}.${ext}"
