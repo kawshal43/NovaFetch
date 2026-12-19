@@ -305,6 +305,46 @@ export const SettingsView: React.FC = () => {
         {tab === 'media' && (
           <div className="space-y-4">
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">Media &amp; Hardware Encoding</h2>
+
+            {/* Recommended Universal / NLE Video Download Output Standard */}
+            <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={settings.media.standardizeVideoToH264Mp4}
+                  onChange={(e) => void update((d) => { d.media.standardizeVideoToH264Mp4 = e.target.checked; return d; })}
+                />
+                <div>
+                  <div className="font-semibold text-slate-900 dark:text-white">
+                    Standardize downloaded videos to universal H.264 MP4 (Recommended)
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Prefers native H.264 + AAC streams with zero re-encoding; automatically converts VP9, AV1, HEVC,
+                    10-bit HDR, or Opus downloads using GPU acceleration (or CPU fallback) to match the specs below.
+                  </div>
+                </div>
+              </label>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 text-[11px]">
+                {[
+                  ['Video codec', 'H.264 (AVC / avc1)'],
+                  ['Audio codec', 'AAC'],
+                  ['File extension', '.mp4'],
+                  ['Pixel format', 'YUV 4:2:0'],
+                  ['Bit depth', '8-bit'],
+                  ['Frame rate', 'Same as original'],
+                ].map(([label, val]) => (
+                  <div
+                    key={label}
+                    className="px-2.5 py-1.5 rounded bg-white dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800"
+                  >
+                    <div className="text-[10px] text-slate-400">{label}</div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-100">{val}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
             <div className="grid grid-cols-2 gap-4">
               <div>
                 <label className="block font-medium mb-1">Default Video Format</label>

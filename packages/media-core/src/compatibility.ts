@@ -336,6 +336,78 @@ export function validateConversionOptions(
   };
 }
 
+export interface StandardVideoComplianceReport {
+  hasVideo: boolean;
+  isCompliant: boolean;
+  needsVideoEncode: boolean;
+  needsAudioEncode: boolean;
+  needsContainerRemux: boolean;
+  reasons: string[];
+}
+
+/**
+ * Checks whether a probed video file strictly matches the recommended universal/NLE profile:
+ *   - Video codec: H.264 (AVC / avc1)
+ *   - Audio codec: AAC (if audio stream present)
+ *   - Container / extension: .mp4
+ *   - Pixel format & bit depth: YUV 4:2:0 8-bit (yuv420p / yuvj420p)
+ *   - Frame rate: Same as original (preserved untouched)
+ */
+export function inspectStandardH264Mp4Compliance(
+  probe: MediaProbeResult,
+  filePath: string,
+): StandardVideoComplianceReport {
+  const video = probe.videoStream;
+  if (!video) {
+    return {
+      hasVideo: false,
+      isCompliant: true,
+      needsVideoEncode: false,
+      needsAudioEncode: false,
+      needsContainerRemux: false,
+      reasons: [],
+    };
+  }
+
+  const reasons: string[] = [];
+  const vCodec = video.codecName.toLowerCase();
+  const pixFmt = (video.pixFmt ?? '').toLowerCase();
+  const isH264 = vCodec === 'h264';
+  const isYuv420p8Bit = pixFmt === 'yuv420p' || pixFmt === 'yuvj420p';
+
+  if (!isH264) {
+    reasons.push(`video codec is ${vCodec || 'unknown'} (target: H.264/avc1)`);
+  }
+  if (!isYuv420p8Bit) {
+    reasons.push(`pixel format is ${pixFmt || 'unknown'} (target: yuv420p 8-bit)`);
+  }
+
+  const audio = probe.audioStream;
+  const aCodec = (audio?.codecName ?? '').toLowerCase();
+  const needsAudioEncode = Boolean(audio && aCodec !== 'aac');
+  if (needsAudioEncode) {
+    reasons.push(`audio codec is ${aCodec || 'unknown'} (target: AAC)`);
+  }
+
+  const isMp4Ext = filePath.toLowerCase().endsWith('.mp4');
+  const formatTokens = probe.formatName.toLowerCase().split(',').map((s) => s.trim());
+  const isMp4Format = formatTokens.includes('mp4');
+  const needsContainerRemux = !isMp4Ext || !isMp4Format;
+  if (needsContainerRemux) {
+    reasons.push(`container/extension is not .mp4`);
+  }
+
+  const needsVideoEncode = !isH264 || !isYuv420p8Bit;
+  return {
+    hasVideo: true,
+    isCompliant: !needsVideoEncode && !needsAudioEncode && !needsContainerRemux,
+    needsVideoEncode,
+    needsAudioEncode,
+    needsContainerRemux,
+    reasons,
+  };
+}
+
 export function getVideoContainers(): readonly VideoContainer[] {
   return ['mp4', 'mkv', 'mov', 'webm', 'avi', 'm4v', 'mxf', 'ts'];
 }

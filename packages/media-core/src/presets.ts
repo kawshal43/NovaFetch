@@ -3,8 +3,8 @@ import type { MediaPreset } from '@novafetch/shared';
 export const BUILTIN_MEDIA_PRESETS: readonly MediaPreset[] = [
   {
     id: 'max-compatibility',
-    name: 'Maximum Compatibility',
-    description: 'Universal MP4 (H.264 + AAC) playable on Windows, macOS, phones, TVs, and browsers.',
+    name: 'Maximum Compatibility (H.264 MP4)',
+    description: 'Universal MP4 — H.264 (AVC / avc1), AAC audio, YUV 4:2:0 8-bit, same frame rate as original.',
     category: 'compatibility',
     builtIn: true,
     options: {

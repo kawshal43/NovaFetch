@@ -26,7 +26,10 @@ import {
 import type { NovaFetchRepository } from '@novafetch/database';
 import {
   BUILTIN_MEDIA_PRESETS,
+  buildStandardH264Mp4Options,
+  inspectStandardH264Mp4Compliance,
   probeHardwareCapabilities,
+  probeMediaFile,
   runMediaConversion,
 } from '@novafetch/media-core';
 import { Aria2Manager } from './aria2-manager.js';
@@ -888,8 +891,11 @@ export class DownloadController extends EventEmitter {
       throw new Error(`Downloaded file missing at ${producedPath}`);
     }
 
-    // Optional post-download FFmpeg conversion
+    // Optional post-download FFmpeg conversion OR automatic universal H.264/AAC/.mp4/YUV420 8-bit standardization
     let finalProducedPath = producedPath;
+    const settings = this.getSettings();
+    const activeExec = this.activeDownloads.get(jobId);
+
     if (job.conversionJson) {
       const convOpts = JSON.parse(job.conversionJson) as ConversionOptions;
       if (convOpts.mode !== 'original') {
@@ -911,6 +917,8 @@ export class DownloadController extends EventEmitter {
           outputFilename: convOpts.outputFilename || path.basename(job.filename, path.extname(job.filename)),
           options: convOpts,
           hwReport,
+          onSpawned: (proc) => this.processTracker.register(proc, 'ffmpeg'),
+          signal: activeExec?.abortController.signal,
           onProgress: (ev) => {
             this.opts.repo.updateDownloadProgress(jobId, {
               progress: ev.progress,
@@ -932,6 +940,75 @@ export class DownloadController extends EventEmitter {
         }
 
         finalProducedPath = convRes.outputPath;
+      }
+    } else if (settings.media.standardizeVideoToH264Mp4 && !job.expectedHashJson) {
+      const meta = job.metadataJson
+        ? (JSON.parse(job.metadataJson) as { audioOnly?: boolean })
+        : undefined;
+      const isAudioOnlyJob = Boolean(meta?.audioOnly) || job.category === 'audio';
+      const isVideoCandidate =
+        !isAudioOnlyJob &&
+        (job.engine === 'yt-dlp' ||
+          job.category === 'videos' ||
+          /\.(mp4|webm|mkv|mov|m4v|avi|flv|ogv|ts|mts|m2ts|3gp|wmv)$/i.test(producedPath));
+
+      if (isVideoCandidate) {
+        let probed: Awaited<ReturnType<typeof probeMediaFile>> | null = null;
+        try {
+          probed = await probeMediaFile(this.opts.enginePaths.ffprobe, producedPath);
+        } catch {
+          // Non-media or unreadable file; leave untouched
+        }
+
+        if (probed) {
+          const compliance = inspectStandardH264Mp4Compliance(probed, producedPath);
+          if (compliance.hasVideo && !compliance.isCompliant) {
+            job = this.opts.repo.transitionDownloadState(
+              jobId,
+              'converting',
+              {
+                progress: 0,
+                speedBps: 0,
+                etaSec: null,
+              },
+              `Standardizing video to H.264 (avc1) / AAC / .mp4 / YUV 4:2:0 8-bit (${compliance.reasons.join(', ')})`,
+            );
+            this.emit('job:updated', job);
+
+            const hwReport = await this.getHardwareProbe();
+            const stdOpts = buildStandardH264Mp4Options({
+              compliance,
+              hardwareAccel: settings.media.hardwareAccel,
+              allowCpuFallback: settings.media.allowCpuFallback,
+              outputDir: job.saveDir,
+              outputFilename: path.basename(job.filename, path.extname(job.filename)),
+            });
+
+            const convRes = await runMediaConversion({
+              jobId: `std-${jobId}`,
+              ffmpegPath: this.opts.enginePaths.ffmpeg,
+              ffprobePath: this.opts.enginePaths.ffprobe,
+              inputPath: producedPath,
+              outputDir: job.saveDir,
+              outputFilename: path.basename(job.filename, path.extname(job.filename)),
+              options: stdOpts,
+              hwReport,
+              onSpawned: (proc) => this.processTracker.register(proc, 'ffmpeg'),
+              signal: activeExec?.abortController.signal,
+              onProgress: (ev) => {
+                this.opts.repo.updateDownloadProgress(jobId, {
+                  progress: ev.progress,
+                  downloadedBytes: job!.downloadedBytes,
+                  speedBps: 0,
+                  etaSec: ev.etaSec,
+                });
+                const updated = this.opts.repo.getDownload(jobId);
+                if (updated) this.emit('job:updated', updated);
+              },
+            });
+            finalProducedPath = convRes.outputPath;
+          }
+        }
       }
     }
 

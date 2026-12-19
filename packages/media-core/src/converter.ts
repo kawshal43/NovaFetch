@@ -13,6 +13,7 @@ import {
 } from '@novafetch/shared';
 import {
   CONTAINER_COMPATIBILITY_MATRIX,
+  type StandardVideoComplianceReport,
   canRemuxLosslessly,
   isAudioOnlyFormat,
   validateConversionOptions,
@@ -182,12 +183,32 @@ export function buildFfmpegArgs(params: {
       args.push('-c:v', 'copy');
     } else {
       const effectiveEnc = videoEncoder === 'copy' ? 'libx264' : videoEncoder;
+      const isH264Enc =
+        effectiveEnc === 'libx264' ||
+        effectiveEnc === 'h264_nvenc' ||
+        effectiveEnc === 'h264_qsv' ||
+        effectiveEnc === 'h264_amf' ||
+        effectiveEnc === 'h264_videotoolbox';
+
+      // yuv420p requires even width/height; guard odd-dimension sources without altering normal even resolutions
+      if (
+        isH264Enc &&
+        (!options.resolution || options.resolution === 'original') &&
+        probe.videoStream?.width &&
+        probe.videoStream?.height &&
+        (probe.videoStream.width % 2 !== 0 || probe.videoStream.height % 2 !== 0)
+      ) {
+        filters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+      }
+
       args.push('-c:v', effectiveEnc);
       if (filters.length > 0) {
         args.push('-vf', filters.join(','));
       }
       if (options.constantFrameRate) {
         args.push('-fps_mode', 'cfr');
+      } else if (!options.fps || options.fps === 'original') {
+        args.push('-fps_mode', 'passthrough');
       }
 
       if (effectiveEnc === 'prores_ks') {
@@ -274,6 +295,17 @@ export function buildFfmpegArgs(params: {
         } else if (options.videoBitrateKbps) {
           args.push('-b:v', `${options.videoBitrateKbps}k`);
         }
+      }
+
+      if (
+        options.outputFormat === 'mp4' &&
+        (effectiveEnc === 'libx264' ||
+          effectiveEnc === 'h264_nvenc' ||
+          effectiveEnc === 'h264_qsv' ||
+          effectiveEnc === 'h264_amf' ||
+          effectiveEnc === 'h264_videotoolbox')
+      ) {
+        args.push('-tag:v', 'avc1');
       }
     }
   }
@@ -567,6 +599,33 @@ export async function runMediaConversion(params: RunConversionParams): Promise<C
     fs.rmSync(tempOutputPath, { force: true });
     throw err;
   }
+}
+
+export function buildStandardH264Mp4Options(params: {
+  compliance: StandardVideoComplianceReport;
+  hardwareAccel: ConversionOptions['hardwareAccel'];
+  allowCpuFallback: boolean;
+  outputDir: string;
+  outputFilename?: string;
+}): ConversionOptions {
+  return {
+    mode: 'custom',
+    presetId: 'max-compatibility',
+    outputFormat: 'mp4',
+    videoCodec: params.compliance.needsVideoEncode ? 'h264' : 'copy',
+    audioCodec: params.compliance.needsAudioEncode ? 'aac' : 'copy',
+    resolution: 'original',
+    fps: 'original',
+    crf: 18,
+    audioBitrateKbps: 192,
+    encoderPreset: 'fast',
+    fastStart: true,
+    hardwareAccel: params.hardwareAccel,
+    allowCpuFallback: params.allowCpuFallback,
+    keepOriginal: false,
+    outputDir: params.outputDir,
+    outputFilename: params.outputFilename,
+  };
 }
 
 export function isOutputFormatAudioOnly(fmt: ConversionOptions['outputFormat']): boolean {
