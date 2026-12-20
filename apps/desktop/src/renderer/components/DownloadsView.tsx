@@ -82,7 +82,7 @@ function isRowIndeterminate(job: DownloadJobRecord): boolean {
     job.state === 'connecting' ||
     job.state === 'merging' ||
     job.state === 'verifying' ||
-    job.state === 'converting' ||
+    (job.state === 'converting' && job.progress <= 0) ||
     (job.state === 'downloading' && job.progress <= 0)
   );
 }
@@ -93,7 +93,7 @@ function getRowSpeedLabel(job: DownloadJobRecord): string {
   if (job.state === 'downloading') return 'Starting...';
   if (job.state === 'merging') return 'Merging...';
   if (job.state === 'verifying') return 'Finalizing...';
-  if (job.state === 'converting') return 'Converting...';
+  if (job.state === 'converting') return 'H.264 MP4...';
   if (job.state === 'retrying') return 'Retrying...';
   return '—';
 }
@@ -569,7 +569,7 @@ export const DownloadsView: React.FC = () => {
                         <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300 tabular-nums w-11 text-right">
                           {job.state === 'completed'
                             ? '100%'
-                            : job.state === 'downloading' || job.state === 'merging'
+                            : job.state === 'downloading' || job.state === 'merging' || job.state === 'converting'
                               ? `${job.progress.toFixed(1)}%`
                               : `${job.progress.toFixed(0)}%`}
                         </span>

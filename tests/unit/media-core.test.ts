@@ -3,7 +3,9 @@ import {
   BUILTIN_MEDIA_PRESETS,
   CONTAINER_COMPATIBILITY_MATRIX,
   buildFfmpegArgs,
+  buildStandardH264Mp4Options,
   canRemuxLosslessly,
+  inspectStandardH264Mp4Compliance,
   validateConversionOptions,
 } from '@novafetch/media-core';
 import type { ConversionOptions, HardwareProbeReport, MediaProbeResult } from '@novafetch/shared';
@@ -169,5 +171,70 @@ describe('Media compatibility matrix & presets', () => {
     expect(args).toContain('-q:v');
     expect(args).toContain('-tag:v');
     expect(args).toContain('hvc1');
+  });
+
+  it('detects H.264/AAC/yuv420p 8-bit MP4 compliance and flags VP9/AV1/10-bit/Opus for standardization', () => {
+    const ok = inspectStandardH264Mp4Compliance(sampleProbe, 'C:\\clip.mp4');
+    expect(ok.isCompliant).toBe(true);
+    expect(ok.needsVideoEncode).toBe(false);
+    expect(ok.needsAudioEncode).toBe(false);
+
+    const vp9TenBitProbe: MediaProbeResult = {
+      ...sampleProbe,
+      filePath: 'C:\\clip.webm',
+      formatName: 'matroska,webm',
+      videoStream: { index: 0, codecType: 'video', codecName: 'vp9', width: 1920, height: 1080, fps: 60, pixFmt: 'yuv420p10le' },
+      audioStream: { index: 1, codecType: 'audio', codecName: 'opus', sampleRate: 48000, channels: 2 },
+    };
+    const bad = inspectStandardH264Mp4Compliance(vp9TenBitProbe, 'C:\\clip.webm');
+    expect(bad.isCompliant).toBe(false);
+    expect(bad.needsVideoEncode).toBe(true);
+    expect(bad.needsAudioEncode).toBe(true);
+    expect(bad.needsContainerRemux).toBe(true);
+
+    const opts = buildStandardH264Mp4Options({
+      compliance: bad,
+      hardwareAccel: 'auto',
+      allowCpuFallback: true,
+      outputDir: 'C:\\out',
+    });
+    expect(opts.outputFormat).toBe('mp4');
+    expect(opts.videoCodec).toBe('h264');
+    expect(opts.audioCodec).toBe('aac');
+    expect(opts.fps).toBe('original');
+
+    const args = buildFfmpegArgs({
+      inputPath: 'C:\\clip.webm',
+      tempOutputPath: 'C:\\out\\clip.mp4',
+      options: opts,
+      probe: vp9TenBitProbe,
+      videoEncoder: 'libx264',
+      hardwareAccelerated: false,
+      audioEncoder: 'aac',
+    });
+    expect(args).toContain('-pix_fmt');
+    expect(args).toContain('yuv420p');
+    expect(args).toContain('-tag:v');
+    expect(args).toContain('avc1');
+    expect(args).toContain('-fps_mode');
+    expect(args).toContain('passthrough');
+
+    // H.264 8-bit video with Opus audio only needs audio AAC encode + lossless video copy
+    const h264OpusProbe: MediaProbeResult = {
+      ...sampleProbe,
+      audioStream: { index: 1, codecType: 'audio', codecName: 'opus', sampleRate: 48000, channels: 2 },
+    };
+    const audioOnlyFix = inspectStandardH264Mp4Compliance(h264OpusProbe, 'C:\\clip.mp4');
+    expect(audioOnlyFix.isCompliant).toBe(false);
+    expect(audioOnlyFix.needsVideoEncode).toBe(false);
+    expect(audioOnlyFix.needsAudioEncode).toBe(true);
+    const copyOpts = buildStandardH264Mp4Options({
+      compliance: audioOnlyFix,
+      hardwareAccel: 'auto',
+      allowCpuFallback: true,
+      outputDir: 'C:\\out',
+    });
+    expect(copyOpts.videoCodec).toBe('copy');
+    expect(copyOpts.audioCodec).toBe('aac');
   });
 });

@@ -321,7 +321,7 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
           singleJob.state === 'connecting' ||
           singleJob.state === 'merging' ||
           singleJob.state === 'verifying' ||
-          singleJob.state === 'converting' ||
+          (singleJob.state === 'converting' && singleJob.progress <= 0) ||
           (singleJob.state === 'downloading' && singleJob.progress <= 0));
       const displayPct = completed ? 100 : Math.min(100, Math.max(0, singleJob.progress));
       const stageLabel = completed
@@ -335,7 +335,7 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
               : singleJob.state === 'verifying'
                 ? 'Finalizing file...'
                 : singleJob.state === 'converting'
-                  ? 'Converting media...'
+                  ? 'Converting to H.264 MP4...'
                   : singleJob.state === 'paused'
                     ? 'Paused'
                     : singleJob.state === 'retrying'
@@ -353,11 +353,13 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
             ? 'Connecting...'
             : singleJob.state === 'merging'
               ? 'Merging...'
-              : singleJob.state === 'verifying'
-                ? 'Verifying...'
-                : singleJob.state === 'downloading'
-                  ? 'Measuring...'
-                  : '—';
+              : singleJob.state === 'converting'
+                ? 'Converting...'
+                : singleJob.state === 'verifying'
+                  ? 'Verifying...'
+                  : singleJob.state === 'downloading'
+                    ? 'Measuring...'
+                    : '—';
 
       return (
         <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 select-none">
@@ -802,6 +804,7 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
               j.state === 'queued' ||
               j.state === 'merging' ||
               j.state === 'verifying' ||
+              (j.state === 'converting' && j.progress <= 0) ||
               (j.state === 'downloading' && j.progress <= 0);
             return (
               <div
@@ -815,11 +818,13 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
                       ? `100% · ${formatBytes(j.totalBytes ?? j.downloadedBytes)}`
                       : j.state === 'downloading'
                         ? `${j.progress.toFixed(1)}% · ${j.speedBps > 0 ? formatSpeed(j.speedBps) : 'Measuring...'}`
-                        : j.state === 'connecting'
-                          ? 'Connecting...'
-                          : j.state === 'merging'
-                            ? '99% · Merging...'
-                            : j.state}
+                        : j.state === 'converting'
+                          ? `${j.progress.toFixed(1)}% · H.264 MP4...`
+                          : j.state === 'connecting'
+                            ? 'Connecting...'
+                            : j.state === 'merging'
+                              ? '99% · Merging...'
+                              : j.state}
                   </span>
                 </div>
                 <div className="relative w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">

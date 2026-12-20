@@ -49,15 +49,16 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
   fs.mkdirSync(params.tempDir, { recursive: true });
   const outTemplate = path.join(params.tempDir, `${params.outputBaseName}.%(ext)s`);
 
-  // Default every video download to MP4 (prefer native MP4+M4A streams, fall back to best + MP4 merge/remux)
+  // Prefer native H.264 (avc1) + AAC (mp4a) in MP4 first so 1080p/720p videos need zero re-encoding;
+  // higher tiers (2K/4K VP9/AV1) still download and auto-standardize to H.264/AAC 8-bit YUV 4:2:0 MP4 when enabled.
   let formatSelector =
-    'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[ext=mp4]/bestvideo+bestaudio/best';
+    'bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/best[vcodec^=avc1][ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best';
   if (params.audioOnly) {
     formatSelector = params.audioFormatId || 'bestaudio/best';
   } else if (params.formatId && params.audioFormatId) {
     formatSelector = `${params.formatId}+${params.audioFormatId}/${params.formatId}`;
   } else if (params.formatId) {
-    formatSelector = `${params.formatId}+bestaudio[ext=m4a]/${params.formatId}+bestaudio/${params.formatId}`;
+    formatSelector = `${params.formatId}+bestaudio[acodec^=mp4a]/${params.formatId}+bestaudio[ext=m4a]/${params.formatId}+bestaudio/${params.formatId}`;
   }
 
   const args: string[] = [

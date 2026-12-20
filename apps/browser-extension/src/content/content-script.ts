@@ -434,7 +434,15 @@ function bootstrapContentScript(): void {
     const videoFmts = fmts.filter((f) => f.hasVideo && (f.height || f.resolution));
     const audioFmts = fmts
       .filter((f) => !f.hasVideo && f.hasAudio)
-      .sort((a, b) => (b.ext === 'm4a' ? 1 : 0) - (a.ext === 'm4a' ? 1 : 0) || (b.abrKbps ?? 0) - (a.abrKbps ?? 0));
+      .sort((a, b) => {
+        const aAac = /^mp4a/i.test(a.acodec ?? '') ? 1 : 0;
+        const bAac = /^mp4a/i.test(b.acodec ?? '') ? 1 : 0;
+        if (bAac !== aAac) return bAac - aAac;
+        const aM4a = a.ext === 'm4a' ? 1 : 0;
+        const bM4a = b.ext === 'm4a' ? 1 : 0;
+        if (bM4a !== aM4a) return bM4a - aM4a;
+        return (b.abrKbps ?? 0) - (a.abrKbps ?? 0);
+      });
     const bestAudio = audioFmts[0];
     const bestAudioBytes = bestAudio?.filesizeBytes ?? bestAudio?.filesizeApproxBytes ?? 0;
 
@@ -453,8 +461,8 @@ function bootstrapContentScript(): void {
           continue;
         }
         const score = (x: AnalyzedFormat) =>
-          (x.ext.toLowerCase() === 'mp4' ? 1000 : 0) +
-          (x.vcodec?.startsWith('avc1') ? 300 : 0) +
+          (/^avc1/i.test(x.vcodec ?? '') ? 2000 : 0) +
+          (x.ext.toLowerCase() === 'mp4' ? 500 : 0) +
           (x.fps ?? 0) * 2 +
           (x.tbrKbps ?? 0) / 100;
         if (score(f) > score(prev)) {

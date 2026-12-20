@@ -1,9 +1,12 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   BUILTIN_MEDIA_PRESETS,
+  buildStandardH264Mp4Options,
+  inspectStandardH264Mp4Compliance,
   probeHardwareCapabilities,
   probeMediaFile,
   runMediaConversion,
@@ -207,5 +210,55 @@ describe('Real FFmpeg / FFprobe / GPU Conversion Engine', () => {
     await expect(promise).rejects.toThrow(/cancelled/i);
     const leftovers = fs.existsSync(outDir) ? fs.readdirSync(outDir) : [];
     expect(leftovers).toHaveLength(0);
+  });
+
+  it('standardizes non-compliant 10-bit VP9/Opus WebM to H.264 (avc1) + AAC + .mp4 + YUV 4:2:0 8-bit preserving original FPS', async () => {
+    const srcWebm = path.join(workDir, 'source-10bit-vp9-24fps.webm');
+    execFileSync(
+      enginePaths.ffmpeg,
+      [
+        '-hide_banner', '-y', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'testsrc=duration=1.5:size=640x360:rate=24',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.5',
+        '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuv420p10le', '-deadline', 'realtime', '-cpu-used', '8',
+        '-c:a', 'libopus', '-b:a', '96k',
+        srcWebm,
+      ],
+      { timeout: 30000 },
+    );
+
+    const srcProbe = await probeMediaFile(enginePaths.ffprobe, srcWebm);
+    const before = inspectStandardH264Mp4Compliance(srcProbe, srcWebm);
+    expect(before.isCompliant).toBe(false);
+    expect(before.needsVideoEncode).toBe(true);
+    expect(before.needsAudioEncode).toBe(true);
+    expect(before.needsContainerRemux).toBe(true);
+
+    const outDir = path.join(workDir, 'out-std-h264');
+    const opts = buildStandardH264Mp4Options({
+      compliance: before,
+      hardwareAccel: 'auto',
+      allowCpuFallback: true,
+      outputDir: outDir,
+      outputFilename: 'standardized',
+    });
+    const res = await runMediaConversion({
+      jobId: 'test-std-h264',
+      ffmpegPath: enginePaths.ffmpeg,
+      ffprobePath: enginePaths.ffprobe,
+      inputPath: srcWebm,
+      outputDir: outDir,
+      outputFilename: 'standardized',
+      options: opts,
+      hwReport,
+    });
+
+    expect(res.outputPath.endsWith('.mp4')).toBe(true);
+    expect(res.probe.videoStream?.codecName).toBe('h264');
+    expect(res.probe.videoStream?.pixFmt).toBe('yuv420p');
+    expect(res.probe.videoStream?.fps).toBe(24);
+    expect(res.probe.audioStream?.codecName).toBe('aac');
+    const after = inspectStandardH264Mp4Compliance(res.probe, res.outputPath);
+    expect(after.isCompliant).toBe(true);
   });
 });
