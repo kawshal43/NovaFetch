@@ -1,7 +1,7 @@
 {
   "bomFormat": "NovaFetch-SBOM",
   "specVersion": "1.0",
-  "generatedAt": "2026-12-20T15:52:55.649Z",
+  "generatedAt": "2026-12-20T16:10:29.343Z",
   "application": {
     "name": "NovaFetch",
     "version": "1.0.0-rc.1",
@@ -75,7 +75,7 @@
       "binary": "novafetch-native-host.exe",
       "version": "1.0.0",
       "license": "MIT (Rust static CRT, crates: serde, serde_json)",
-      "sha256": "da17bff618ebbe17819aa31b2703e7ad730cd6693ea07962a11b99f17f21b9b4"
+      "sha256": "9b185d7031c776566d01637a4c1e5ec0e1ab04295b68696fd366c58e11194110"
     }
   },
   "npmDependencyCount": 534,

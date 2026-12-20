@@ -389,15 +389,23 @@ fn forward_request(req: NativeRequest, origin_ext_id: &str) -> NativeResponse {
             );
         }
         Err(PipeSendError::Offline(err_msg)) => {
-            let should_auto_launch = matches!(
-                req.command.as_str(),
-                "open_app"
-                    | "analyze_url"
-                    | "enqueue_download"
-                    | "enqueue_batch"
-                    | "open_download_dialog"
-                    | "open_batch_dialog"
-            );
+            // Never auto-launch NovaFetch desktop for silent background Smart Prefetch requests
+            let is_prefetch = req
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("prefetch"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let should_auto_launch = !is_prefetch
+                && matches!(
+                    req.command.as_str(),
+                    "open_app"
+                        | "analyze_url"
+                        | "enqueue_download"
+                        | "enqueue_batch"
+                        | "open_download_dialog"
+                        | "open_batch_dialog"
+                );
             if !should_auto_launch {
                 return NativeResponse::err(
                     req_id,

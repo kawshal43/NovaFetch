@@ -18,6 +18,7 @@ const elBtnRescan = document.getElementById('btn-rescan') as HTMLButtonElement;
 const elPermBanner = document.getElementById('permission-banner')!;
 const elPolicyBanner = document.getElementById('policy-banner')!;
 const elChkFloating = document.getElementById('chk-floating') as HTMLInputElement;
+const elChkPrefetch = document.getElementById('chk-prefetch') as HTMLInputElement;
 const elChkHandover = document.getElementById('chk-handover') as HTMLInputElement;
 const elBtnExclude = document.getElementById('btn-exclude-site') as HTMLButtonElement;
 
@@ -182,11 +183,19 @@ async function initPopup(): Promise<void> {
 
   try {
     const resp = (await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' })) as
-      | { settings?: { floatingButtonEnabled: boolean; downloadInterceptionEnabled: boolean; excludedSites: string[] } }
+      | {
+          settings?: {
+            floatingButtonEnabled: boolean;
+            prefetchQualitiesEnabled?: boolean;
+            downloadInterceptionEnabled: boolean;
+            excludedSites: string[];
+          };
+        }
       | undefined;
     const s = resp?.settings;
     if (s) {
       elChkFloating.checked = s.floatingButtonEnabled;
+      elChkPrefetch.checked = s.prefetchQualitiesEnabled !== false;
       elChkHandover.checked = s.downloadInterceptionEnabled;
       const cleanHost = currentHost.replace(/^www\./, '').toLowerCase();
       elBtnExclude.textContent = s.excludedSites.includes(cleanHost) ? 'Re-enable site' : 'Exclude site';
@@ -260,6 +269,13 @@ elChkFloating.addEventListener('change', () => {
   void chrome.runtime.sendMessage({
     type: 'UPDATE_SETTINGS',
     patch: { floatingButtonEnabled: elChkFloating.checked },
+  });
+});
+
+elChkPrefetch.addEventListener('change', () => {
+  void chrome.runtime.sendMessage({
+    type: 'UPDATE_SETTINGS',
+    patch: { prefetchQualitiesEnabled: elChkPrefetch.checked },
   });
 });
 

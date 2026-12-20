@@ -19,6 +19,7 @@ interface ExtensionSettings {
   settingsVersion?: number;
   mediaDetectionEnabled: boolean;
   floatingButtonEnabled: boolean;
+  prefetchQualitiesEnabled: boolean;
   downloadInterceptionEnabled: boolean;
   interceptionMinSizeBytes: number;
   excludedSites: string[];
@@ -28,6 +29,7 @@ const DEFAULT_SETTINGS: ExtensionSettings = {
   settingsVersion: SETTINGS_VERSION,
   mediaDetectionEnabled: true,
   floatingButtonEnabled: true,
+  prefetchQualitiesEnabled: true,
   // External on-demand downloader by default: leave Chrome's built-in downloader untouched unless user opts in
   downloadInterceptionEnabled: false,
   interceptionMinSizeBytes: 0,
@@ -40,6 +42,32 @@ const handledDownloadIds = new Set<number>();
 const tabMutationQueues = new Map<number, Promise<unknown>>();
 const tabGenerations = new Map<number, number>();
 const tabUrlNoHash = new Map<number, string>();
+const swAnalysisCache = new Map<string, { data: Record<string, unknown>; expiresAt: number }>();
+const swInFlightAnalyses = new Map<string, Promise<NativeHostResponse>>();
+const lastHostPrefetchAt = new Map<string, number>();
+let activeSwPrefetches = 0;
+let prefetchOfflineUntil = 0;
+
+function getCachedAnalysis(url: string): Record<string, unknown> | null {
+  const entry = swAnalysisCache.get(url);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    swAnalysisCache.delete(url);
+    return null;
+  }
+  swAnalysisCache.delete(url);
+  swAnalysisCache.set(url, entry);
+  return entry.data;
+}
+
+function storeCachedAnalysis(url: string, data: Record<string, unknown>): void {
+  if (data.skipped || data.unsupportedReason) return;
+  if (swAnalysisCache.size >= 80) {
+    const oldest = swAnalysisCache.keys().next().value;
+    if (oldest) swAnalysisCache.delete(oldest);
+  }
+  swAnalysisCache.set(url, { data, expiresAt: Date.now() + 8 * 60 * 1000 });
+}
 
 function stripUrlHash(rawUrl: string): string {
   const idx = rawUrl.indexOf('#');
@@ -916,7 +944,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             });
             return;
           }
-          const res = await sendNativeCommand(
+          const cached = getCachedAnalysis(url);
+          if (cached) {
+            sendResponse({ protocolVersion: 1, requestId: 'sw-cache', ok: true, data: cached });
+            return;
+          }
+          const existing = swInFlightAnalyses.get(url);
+          if (existing) {
+            const joined = await existing;
+            if (joined.ok && joined.data && !joined.data.skipped) {
+              sendResponse(joined);
+              return;
+            }
+          }
+          const pending = sendNativeCommand(
             'analyze_url',
             {
               url,
@@ -927,8 +968,91 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             },
             undefined,
             30000,
-          );
+          ).finally(() => {
+            if (swInFlightAnalyses.get(url) === pending) {
+              swInFlightAnalyses.delete(url);
+            }
+          });
+          swInFlightAnalyses.set(url, pending);
+          const res = await pending;
+          if (res.ok && res.data) {
+            prefetchOfflineUntil = 0;
+            storeCachedAnalysis(url, res.data);
+          }
           sendResponse(res);
+          return;
+        }
+
+        case 'PREFETCH_MEDIA': {
+          const url = String(msg.url ?? '');
+          const settings = await getSettings();
+          if (!settings.prefetchQualitiesEnabled || !url || !/^https?:\/\//i.test(url)) {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+          if (STORE_COMPLIANT && isYouTubeHost(url)) {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+          const cached = getCachedAnalysis(url);
+          if (cached) {
+            sendResponse({ ok: true, data: cached, cached: true });
+            return;
+          }
+          if (swInFlightAnalyses.has(url)) {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+          const now = Date.now();
+          if (now < prefetchOfflineUntil || activeSwPrefetches >= 1) {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+          let host = '';
+          try {
+            host = new URL(url).hostname.toLowerCase();
+          } catch {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+          if (now - (lastHostPrefetchAt.get(host) ?? 0) < 2500) {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+
+          activeSwPrefetches += 1;
+          lastHostPrefetchAt.set(host, now);
+          const pending = sendNativeCommand(
+            'analyze_url',
+            {
+              url,
+              prefetch: true,
+              headers: {
+                referer: msg.referer ? String(msg.referer) : undefined,
+                userAgent: navigator.userAgent,
+              },
+            },
+            undefined,
+            25000,
+          ).finally(() => {
+            activeSwPrefetches = Math.max(0, activeSwPrefetches - 1);
+            if (swInFlightAnalyses.get(url) === pending) {
+              swInFlightAnalyses.delete(url);
+            }
+          });
+          swInFlightAnalyses.set(url, pending);
+
+          const res = await pending;
+          if (res.ok && res.data && !res.data.skipped) {
+            prefetchOfflineUntil = 0;
+            storeCachedAnalysis(url, res.data);
+            sendResponse({ ok: true, data: res.data });
+            return;
+          }
+          if (!res.ok && (res.error?.code === 'DESKTOP_OFFLINE' || res.error?.code === 'NATIVE_HOST_ERROR')) {
+            prefetchOfflineUntil = Date.now() + 45_000;
+          }
+          sendResponse({ ok: false, skipped: true });
           return;
         }
 

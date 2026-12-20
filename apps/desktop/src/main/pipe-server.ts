@@ -318,8 +318,16 @@ export class SecureNamedPipeServer {
         const url = typeof payload?.url === 'string' ? payload.url : '';
         if (!url) throw new Error('Missing url in analyze_url payload');
         const headers = payload?.headers as { referer?: string; userAgent?: string } | undefined;
-        // Analyze single video/file quickly (never scrape infinite YouTube Mix playlists from the floating button)
-        return this.opts.controller.analyzeUrl(url, headers, 'auto', false);
+        const isPrefetch = payload?.prefetch === true;
+        try {
+          // Analyze single video/file quickly (never scrape infinite YouTube Mix playlists from the floating button)
+          return await this.opts.controller.analyzeUrl(url, headers, 'auto', false, { isPrefetch });
+        } catch (err) {
+          if (isPrefetch && err instanceof Error && err.message === 'PREFETCH_SKIPPED') {
+            return { skipped: true };
+          }
+          throw err;
+        }
       }
 
       case 'open_download_dialog': {

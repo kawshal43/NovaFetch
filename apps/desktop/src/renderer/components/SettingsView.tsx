@@ -546,6 +546,14 @@ export const SettingsView: React.FC = () => {
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
+                  checked={draft.browser.prefetchQualities}
+                  onChange={(e) => update((d) => { d.browser.prefetchQualities = e.target.checked; return d; })}
+                />
+                <span>Smart Prefetch: quietly pre-analyze playing or hovered video qualities (max 1 at a time, rate-limit safe)</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
                   checked={draft.browser.downloadInterceptionEnabled}
                   onChange={(e) => update((d) => { d.browser.downloadInterceptionEnabled = e.target.checked; return d; })}
                 />

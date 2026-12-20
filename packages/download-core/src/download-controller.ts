@@ -37,7 +37,7 @@ import {
 import { Aria2Manager } from './aria2-manager.js';
 import { type ResolvedEnginePaths, verifyFileHash } from './engine-paths.js';
 import { ProcessTracker } from './process-tracker.js';
-import { resolveDownloadSource } from './source-resolver.js';
+import { canonicalizeFacebookUrl, resolveDownloadSource } from './source-resolver.js';
 import { runYtDlpDownload } from './ytdlp-runner.js';
 
 export interface DownloadControllerOptions {
@@ -65,6 +65,9 @@ export class DownloadController extends EventEmitter {
   private readonly activeConversions = new Map<string, AbortController>();
   private readonly conversionQueue: string[] = [];
   private hwProbeCache: HardwareProbeReport | null = null;
+  private readonly analysisCache = new Map<string, { data: AnalyzedSource; expiresAt: number }>();
+  private readonly inFlightAnalyses = new Map<string, Promise<AnalyzedSource>>();
+  private activePrefetches = 0;
   private pollTimer: NodeJS.Timeout | null = null;
   private initialized = false;
   private shuttingDown = false;
@@ -160,20 +163,89 @@ export class DownloadController extends EventEmitter {
     return this.hwProbeCache;
   }
 
+  private isLoopbackUrl(rawUrl: string): boolean {
+    try {
+      const host = new URL(rawUrl).hostname.toLowerCase();
+      return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    } catch {
+      return false;
+    }
+  }
+
   public async analyzeUrl(
     rawUrl: string,
     headers?: { referer?: string; userAgent?: string },
     forceEngine?: 'auto' | 'aria2' | 'yt-dlp',
     allowPlaylist = true,
+    opts?: { bypassCache?: boolean; isPrefetch?: boolean },
   ): Promise<AnalyzedSource> {
     const settings = this.getSettings();
-    return resolveDownloadSource(rawUrl, {
+    const proxyUrl =
+      settings.downloads.proxyMode === 'manual' && settings.downloads.proxyUrl
+        ? settings.downloads.proxyUrl
+        : undefined;
+    const engineMode = forceEngine ?? 'auto';
+    const canonicalKeyUrl = canonicalizeFacebookUrl(rawUrl.trim());
+    const cacheKey = `${canonicalKeyUrl}|${engineMode}|${allowPlaylist ? '1' : '0'}|${proxyUrl ?? ''}`;
+    const cacheable = !this.isLoopbackUrl(canonicalKeyUrl);
+
+    if (cacheable && !opts?.bypassCache) {
+      const cached = this.analysisCache.get(cacheKey);
+      if (cached) {
+        if (cached.expiresAt > Date.now()) {
+          // Refresh LRU position
+          this.analysisCache.delete(cacheKey);
+          this.analysisCache.set(cacheKey, cached);
+          return cached.data;
+        }
+        this.analysisCache.delete(cacheKey);
+      }
+
+      const existingInFlight = this.inFlightAnalyses.get(cacheKey);
+      if (existingInFlight) {
+        return existingInFlight;
+      }
+    }
+
+    // Never allow background prefetches to saturate CPU/network or queue up behind each other
+    if (opts?.isPrefetch) {
+      if (!settings.browser.prefetchQualities || this.activePrefetches >= 1) {
+        throw new Error('PREFETCH_SKIPPED');
+      }
+      this.activePrefetches += 1;
+    }
+
+    const work = resolveDownloadSource(rawUrl, {
       enginePaths: this.opts.enginePaths,
       headers,
-      proxyUrl: settings.downloads.proxyMode === 'manual' && settings.downloads.proxyUrl ? settings.downloads.proxyUrl : undefined,
-      forceEngine: forceEngine ?? 'auto',
+      proxyUrl,
+      forceEngine: engineMode,
       allowPlaylist,
-    });
+    })
+      .then((result) => {
+        if (cacheable && !result.unsupportedReason) {
+          if (this.analysisCache.size >= 120) {
+            const oldestKey = this.analysisCache.keys().next().value;
+            if (oldestKey) this.analysisCache.delete(oldestKey);
+          }
+          // 8-minute TTL so reopening menus or popups is instant while expiring signed URLs stay fresh
+          this.analysisCache.set(cacheKey, { data: result, expiresAt: Date.now() + 8 * 60 * 1000 });
+        }
+        return result;
+      })
+      .finally(() => {
+        if (this.inFlightAnalyses.get(cacheKey) === work) {
+          this.inFlightAnalyses.delete(cacheKey);
+        }
+        if (opts?.isPrefetch) {
+          this.activePrefetches = Math.max(0, this.activePrefetches - 1);
+        }
+      });
+
+    if (cacheable) {
+      this.inFlightAnalyses.set(cacheKey, work);
+    }
+    return work;
   }
 
   public checkDiskSpaceBytes(dirPath: string): number | null {

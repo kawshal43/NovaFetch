@@ -1,6 +1,7 @@
 import { ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isYouTubeUrl } from '@novafetch/shared';
 import type { ResolvedEnginePaths } from './engine-paths.js';
 import type { ProcessTracker } from './process-tracker.js';
 
@@ -82,7 +83,6 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
     '--continue',
     '--part',
     '--ffmpeg-location', path.dirname(params.enginePaths.ffmpeg),
-    '--js-runtimes', `deno:${params.enginePaths.deno}`,
     '-f', formatSelector,
     '--progress-template',
     'download:NFPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s',
@@ -91,6 +91,9 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
     '-o', outTemplate,
   ];
 
+  if (isYouTubeUrl(params.url)) {
+    args.push('--js-runtimes', `deno:${params.enginePaths.deno}`);
+  }
   if (!params.audioOnly) {
     // Only remux MP4-compatible containers; leave WebM (VP9/Opus) for FFmpeg H.264/AAC standardization so we never stuff Opus/VP9 into MP4 blindly
     args.push('--merge-output-format', 'mp4', '--remux-video', 'mkv>mp4/mov>mp4/flv>mp4/ts>mp4/m4v>mp4');

@@ -131,6 +131,7 @@ export const AppSettingsSchema = z.object({
   browser: z.object({
     mediaDetectionEnabled: z.boolean().default(true),
     floatingButtonEnabled: z.boolean().default(true),
+    prefetchQualities: z.boolean().default(true),
     downloadInterceptionEnabled: z.boolean().default(false),
     interceptionMinSizeBytes: z.number().int().min(0).default(0),
     excludedSites: z.array(z.string()).default([]),

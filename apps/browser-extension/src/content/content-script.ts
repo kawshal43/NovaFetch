@@ -92,6 +92,7 @@ function bootstrapContentScript(): void {
 
   const overlays = new Map<HTMLMediaElement, OverlayEntry>();
   const analysisCache = new Map<string, AnalyzedPayload>();
+  const prefetchedUrls = new Set<string>();
   const inFlightAnalyses = new Map<
     string,
     Promise<{ ok?: boolean; data?: AnalyzedPayload; error?: { message?: string } } | undefined>
@@ -100,11 +101,14 @@ function bootstrapContentScript(): void {
   let siteExcluded = false;
   let hiddenForPage = false;
   let floatingEnabled = true;
+  let prefetchEnabled = true;
   let mutationObserver: MutationObserver | null = null;
   let scrollTrackRaf = 0;
   let scrollTrackUntil = 0;
   let scanTimer: ReturnType<typeof setTimeout> | null = null;
   let initialRescanTimer: ReturnType<typeof setTimeout> | null = null;
+  let pagePrefetchTimer: ReturnType<typeof setTimeout> | null = null;
+  let playPrefetchTimer: ReturnType<typeof setTimeout> | null = null;
   let driftTimer: ReturnType<typeof setInterval> | null = null;
   let perfEntryCursor = 0;
   const stripHash = (href: string): string => {
@@ -151,6 +155,14 @@ function bootstrapContentScript(): void {
     if (initialRescanTimer) {
       clearTimeout(initialRescanTimer);
       initialRescanTimer = null;
+    }
+    if (pagePrefetchTimer) {
+      clearTimeout(pagePrefetchTimer);
+      pagePrefetchTimer = null;
+    }
+    if (playPrefetchTimer) {
+      clearTimeout(playPrefetchTimer);
+      playPrefetchTimer = null;
     }
     if (driftTimer) {
       clearInterval(driftTimer);
@@ -1796,6 +1808,13 @@ function bootstrapContentScript(): void {
     hostEl.addEventListener('pointerenter', () => {
       entry.pillHovered = true;
       positionOverlay(entry);
+      // Smart Prefetch on hover: start analyzing as soon as cursor touches NovaFetch MP4 (no DOM side effects)
+      if (prefetchEnabled && !entry.menuOpen && entry.mediaEl.isConnected) {
+        const hoverTarget = getBestDownloadTargetForElement(entry.mediaEl);
+        if (hoverTarget.url && !hoverTarget.unresolvedReason) {
+          void triggerSmartPrefetch(hoverTarget.url);
+        }
+      }
     });
     hostEl.addEventListener('pointerleave', () => {
       entry.pillHovered = false;
@@ -1856,6 +1875,62 @@ function bootstrapContentScript(): void {
   globalWin.__nfCollectMedia = collectDomMedia;
   globalWin.__nfGetSelectedLinks = getSelectedLinks;
 
+  async function triggerSmartPrefetch(url: string): Promise<void> {
+    if (!prefetchEnabled || siteExcluded || hiddenForPage || tornDown || document.hidden) return;
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    if (STORE_COMPLIANT && isYouTubeHost(url)) return;
+    if (analysisCache.has(url) || inFlightAnalyses.has(url) || prefetchedUrls.has(url)) return;
+
+    if (prefetchedUrls.size >= 60) {
+      const oldest = prefetchedUrls.values().next().value;
+      if (oldest) prefetchedUrls.delete(oldest);
+    }
+    prefetchedUrls.add(url);
+
+    const resp = await safeSendMessage<{ ok?: boolean; skipped?: boolean; data?: AnalyzedPayload }>({
+      type: 'PREFETCH_MEDIA',
+      url,
+      referer: window.location.href,
+    });
+    if (tornDown) return;
+
+    if (resp?.ok && resp.data && !resp.data.unsupportedReason) {
+      if (analysisCache.size >= 50) {
+        const oldest = analysisCache.keys().next().value;
+        if (oldest) analysisCache.delete(oldest);
+      }
+      analysisCache.set(url, resp.data);
+    } else if (resp?.skipped) {
+      // Skipped because another prefetch was busy — allow retry when hovered or played later
+      prefetchedUrls.delete(url);
+    }
+  }
+
+  function scheduleDedicatedPagePrefetch(): void {
+    if (!prefetchEnabled || siteExcluded || hiddenForPage || tornDown || window.top !== window) return;
+    const knownPage = detectKnownVideoPage(window.location.href, document.title, STORE_COMPLIANT);
+    if (!knownPage?.url) return;
+    if (analysisCache.has(knownPage.url) || prefetchedUrls.has(knownPage.url)) return;
+    if (pagePrefetchTimer) clearTimeout(pagePrefetchTimer);
+    pagePrefetchTimer = setTimeout(() => {
+      pagePrefetchTimer = null;
+      void triggerSmartPrefetch(knownPage.url);
+    }, 600);
+  }
+
+  function schedulePlayingVideoPrefetch(media: HTMLMediaElement): void {
+    if (!prefetchEnabled || siteExcluded || hiddenForPage || tornDown || document.hidden) return;
+    if (playPrefetchTimer) clearTimeout(playPrefetchTimer);
+    playPrefetchTimer = setTimeout(() => {
+      playPrefetchTimer = null;
+      if (tornDown || document.hidden || !media.isConnected || media.paused || media.ended) return;
+      const target = getBestDownloadTargetForElement(media);
+      if (target.url && !target.unresolvedReason) {
+        void triggerSmartPrefetch(target.url);
+      }
+    }, 1500);
+  }
+
   function scanAndSync(): void {
     if (!isContextValid()) {
       teardown();
@@ -1889,6 +1964,8 @@ function bootstrapContentScript(): void {
       }
       repositionAllNow();
     }
+
+    scheduleDedicatedPagePrefetch();
   }
 
   function scheduleScan(delayMs = 250): void {
@@ -1906,7 +1983,10 @@ function bootstrapContentScript(): void {
   async function init(): Promise<void> {
     if (STORE_COMPLIANT && isYouTubeHost(window.location.hostname)) return;
 
-    const resp = await safeSendMessage<{ ok?: boolean; settings?: { floatingButtonEnabled: boolean; excludedSites: string[] } }>({
+    const resp = await safeSendMessage<{
+      ok?: boolean;
+      settings?: { floatingButtonEnabled: boolean; prefetchQualitiesEnabled?: boolean; excludedSites: string[] };
+    }>({
       type: 'GET_SETTINGS',
     });
     if (tornDown) return;
@@ -1916,6 +1996,7 @@ function bootstrapContentScript(): void {
       siteExcluded = isSiteExcluded(window.location.hostname, settings.excludedSites);
       hiddenForPage = siteExcluded;
       floatingEnabled = settings.floatingButtonEnabled;
+      prefetchEnabled = settings.prefetchQualitiesEnabled !== false;
     }
 
     if (!siteExcluded) {
@@ -1939,8 +2020,11 @@ function bootstrapContentScript(): void {
     }
 
     for (const evName of ['loadedmetadata', 'loadeddata', 'play', 'playing', 'pause']) {
-      addTrackedListener(document, evName, () => {
+      addTrackedListener(document, evName, (ev) => {
         if (!siteExcluded) scheduleScan(120);
+        if (evName === 'playing' && ev.target instanceof HTMLVideoElement) {
+          schedulePlayingVideoPrefetch(ev.target);
+        }
       }, true);
     }
 
@@ -2045,13 +2129,18 @@ function bootstrapContentScript(): void {
           return;
         }
         if (area === 'local' && changes.nf_settings?.newValue) {
-          const next = changes.nf_settings.newValue as { floatingButtonEnabled?: boolean; excludedSites?: string[] };
+          const next = changes.nf_settings.newValue as {
+            floatingButtonEnabled?: boolean;
+            prefetchQualitiesEnabled?: boolean;
+            excludedSites?: string[];
+          };
           const excluded = Array.isArray(next.excludedSites)
             ? isSiteExcluded(window.location.hostname, next.excludedSites)
             : false;
           siteExcluded = excluded;
           hiddenForPage = excluded;
           floatingEnabled = next.floatingButtonEnabled !== false;
+          prefetchEnabled = next.prefetchQualitiesEnabled !== false;
           if (!floatingEnabled || hiddenForPage) {
             destroyAllOverlays();
           } else {

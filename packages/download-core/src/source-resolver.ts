@@ -7,6 +7,7 @@ import {
   type SubtitleOption,
   extractSiteLabel,
   inferSourceKindFromUrl,
+  isYouTubeUrl,
   sanitizeFilename,
   sanitizeTitleForFilename,
   validateDownloadUrl,
@@ -371,8 +372,11 @@ export async function analyzeWithYtDlp(
     '--no-warnings',
     '--no-color',
     '--skip-download',
-    '--js-runtimes', `deno:${options.enginePaths.deno}`,
   ];
+  // Only pass Deno JS challenge runtime on YouTube where EJS n-sig solving is required; saves startup latency on Facebook/TikTok/Vimeo/etc.
+  if (isYouTubeUrl(url)) {
+    args.push('--js-runtimes', `deno:${options.enginePaths.deno}`);
+  }
   if (flatPlaylist) {
     args.push('--flat-playlist');
   } else {
@@ -447,6 +451,7 @@ export async function analyzeWithYtDlp(
     }
 
     const rawFormats = Array.isArray(info.formats) ? (info.formats as Array<Record<string, unknown>>) : [];
+    const durationSec = typeof info.duration === 'number' && info.duration > 0 ? info.duration : undefined;
     const AUDIO_ONLY_EXTS = new Set(['mp3', 'm4a', 'wav', 'ogg', 'opus', 'aac', 'flac', 'aiff', 'weba']);
     const formats: MediaFormatOption[] = rawFormats
       .filter((f) => typeof f.format_id === 'string')
@@ -465,6 +470,18 @@ export async function analyzeWithYtDlp(
           rawAcodec !== null
             ? rawAcodec !== 'none'
             : Boolean(AUDIO_ONLY_EXTS.has(extLower) || (rawVcodec === null && !AUDIO_ONLY_EXTS.has(extLower)));
+        const tbrKbps = typeof f.tbr === 'number' && f.tbr > 0 ? Math.round(f.tbr) : undefined;
+        const vbrKbps = typeof f.vbr === 'number' && f.vbr > 0 ? Math.round(f.vbr) : undefined;
+        const abrKbps = typeof f.abr === 'number' && f.abr > 0 ? Math.round(f.abr) : undefined;
+        const exactBytes = typeof f.filesize === 'number' && f.filesize > 0 ? f.filesize : undefined;
+        let approxBytes = typeof f.filesize_approx === 'number' && f.filesize_approx > 0 ? f.filesize_approx : undefined;
+        // When DASH platforms (e.g. Facebook) omit exact byte lengths, estimate honestly from bitrate × duration
+        if (!exactBytes && !approxBytes && durationSec) {
+          const effectiveKbps = tbrKbps ?? (hasVideo ? vbrKbps : abrKbps) ?? vbrKbps ?? abrKbps;
+          if (effectiveKbps && effectiveKbps > 0) {
+            approxBytes = Math.round(durationSec * effectiveKbps * 125);
+          }
+        }
         return {
           formatId: String(f.format_id),
           ext: extLower,
@@ -474,11 +491,11 @@ export async function analyzeWithYtDlp(
           fps: typeof f.fps === 'number' ? f.fps : undefined,
           vcodec: rawVcodec && rawVcodec !== 'none' ? rawVcodec : undefined,
           acodec: rawAcodec && rawAcodec !== 'none' ? rawAcodec : undefined,
-          tbrKbps: typeof f.tbr === 'number' ? Math.round(f.tbr) : undefined,
-          vbrKbps: typeof f.vbr === 'number' ? Math.round(f.vbr) : undefined,
-          abrKbps: typeof f.abr === 'number' ? Math.round(f.abr) : undefined,
-          filesizeBytes: typeof f.filesize === 'number' ? f.filesize : undefined,
-          filesizeApproxBytes: typeof f.filesize_approx === 'number' ? f.filesize_approx : undefined,
+          tbrKbps,
+          vbrKbps,
+          abrKbps,
+          filesizeBytes: exactBytes,
+          filesizeApproxBytes: approxBytes,
           hasVideo,
           hasAudio,
           language: typeof f.language === 'string' ? f.language : undefined,
