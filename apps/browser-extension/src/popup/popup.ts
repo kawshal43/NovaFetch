@@ -72,7 +72,8 @@ function renderList(container: HTMLElement, items: DetectedResource[], emptyText
             qualityLabel: item.kind === 'video' || item.kind === 'stream' ? 'Auto MP4' : item.kind.toUpperCase(),
             audioOnly: item.kind === 'audio',
             fileSizeBytes: item.sizeBytes,
-            referer: currentTabUrl,
+            referer: item.referer || currentTabUrl,
+            idempotencyKey: `popup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           })) as { ok?: boolean; error?: { message?: string } } | undefined;
           btn.textContent = resp?.ok ? 'Opened ✓' : 'Failed';
           if (!resp?.ok && resp?.error?.message) {
@@ -154,10 +155,10 @@ async function initPopup(): Promise<void> {
     currentTabUrl = tab.url ?? '';
     try {
       const parsed = new URL(currentTabUrl);
-      currentHost = parsed.hostname;
-      elSite.textContent = currentHost;
-
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        currentHost = parsed.hostname;
+        elSite.textContent = currentHost;
+        elBtnExclude.disabled = false;
         const hasAll = await chrome.permissions.contains({ origins: ['http://*/*', 'https://*/*'] });
         const hasOrigin = hasAll || (await chrome.permissions.contains({ origins: [`${parsed.origin}/*`] }));
         if (!hasOrigin) {
@@ -165,10 +166,18 @@ async function initPopup(): Promise<void> {
         } else {
           elPermBanner.classList.add('nf-hidden');
         }
+      } else {
+        currentHost = '';
+        elSite.textContent = 'Browser internal page';
+        elBtnExclude.disabled = true;
       }
     } catch {
+      currentHost = '';
       elSite.textContent = 'Browser internal page';
+      elBtnExclude.disabled = true;
     }
+  } else {
+    elBtnExclude.disabled = true;
   }
 
   try {
@@ -269,6 +278,7 @@ elBtnExclude.addEventListener('click', () => {
       host: currentHost,
     })) as { excluded?: boolean } | undefined;
     elBtnExclude.textContent = resp?.excluded ? 'Re-enable site' : 'Exclude site';
+    await scanAndRefreshTabMedia();
   })();
 });
 

@@ -55,10 +55,15 @@ export class ProcessTracker {
 
   public terminateAll(): void {
     for (const [pid, { proc }] of this.children.entries()) {
-      try {
-        proc.kill('SIGTERM');
-      } catch {}
-      this.killProcessTree(pid);
+      // On Windows, call killProcessTree FIRST while parent PID is still alive so taskkill /T terminates child ffmpeg/deno too
+      if (process.platform === 'win32') {
+        this.killProcessTree(pid);
+      } else {
+        try {
+          proc.kill('SIGTERM');
+        } catch {}
+        this.killProcessTree(pid);
+      }
     }
     this.children.clear();
     this.flushPidFile();
@@ -67,10 +72,12 @@ export class ProcessTracker {
   /**
    * Cleans up orphaned NovaFetch-owned engine processes left behind by a previous hard crash.
    * Only kills PIDs whose recorded ownerPid is no longer alive AND whose process image matches an engine name.
+   * Preserves entries belonging to other live sibling NovaFetch instances.
    */
   public cleanupStaleOrphans(): number {
     if (!this.pidFilePath || !fs.existsSync(this.pidFilePath)) return 0;
     let killed = 0;
+    const retainedOtherInstances: TrackedPidEntry[] = [];
     try {
       const entries = JSON.parse(fs.readFileSync(this.pidFilePath, 'utf8')) as TrackedPidEntry[];
       const allowedNames = new Set([
@@ -87,7 +94,10 @@ export class ProcessTracker {
       ]);
       for (const entry of entries) {
         if (entry.ownerPid === process.pid) continue;
-        if (this.isPidAlive(entry.ownerPid)) continue; // Another live NovaFetch instance owns it
+        if (this.isPidAlive(entry.ownerPid)) {
+          retainedOtherInstances.push(entry); // Another live NovaFetch instance owns it — preserve!
+          continue;
+        }
         if (!this.isPidAlive(entry.pid)) continue;
         const image = process.platform === 'win32'
           ? this.getWindowsProcessImageName(entry.pid)
@@ -100,7 +110,7 @@ export class ProcessTracker {
     } catch {
       // Ignore corrupt tracking file
     }
-    this.flushPidFile();
+    this.flushPidFile(retainedOtherInstances);
     return killed;
   }
 
@@ -140,16 +150,25 @@ export class ProcessTracker {
     }
   }
 
-  private flushPidFile(): void {
+  private flushPidFile(extraRetained?: TrackedPidEntry[]): void {
     if (!this.pidFilePath) return;
-    const entries: TrackedPidEntry[] = Array.from(this.children.entries()).map(([pid, info]) => ({
+    let siblingEntries: TrackedPidEntry[] = extraRetained ?? [];
+    if (!extraRetained && fs.existsSync(this.pidFilePath)) {
+      try {
+        const existing = JSON.parse(fs.readFileSync(this.pidFilePath, 'utf8')) as TrackedPidEntry[];
+        siblingEntries = existing.filter((e) => e.ownerPid !== process.pid && this.isPidAlive(e.ownerPid));
+      } catch {
+        siblingEntries = [];
+      }
+    }
+    const ownEntries: TrackedPidEntry[] = Array.from(this.children.entries()).map(([pid, info]) => ({
       pid,
       name: info.name,
       ownerPid: process.pid,
       startedAt: new Date().toISOString(),
     }));
     try {
-      fs.writeFileSync(this.pidFilePath, JSON.stringify(entries, null, 2), 'utf8');
+      fs.writeFileSync(this.pidFilePath, JSON.stringify([...siblingEntries, ...ownEntries], null, 2), 'utf8');
     } catch {}
   }
 }

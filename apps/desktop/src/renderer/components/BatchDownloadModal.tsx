@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { FolderOpen, ListPlus, Loader2, X } from 'lucide-react';
 import { validateDownloadUrl } from '@novafetch/shared';
 import { useAppStore } from '../store/useAppStore';
@@ -9,6 +9,12 @@ export const BatchDownloadModal: React.FC = () => {
   const [saveDir, setSaveDir] = useState(settings?.general.defaultDownloadDir ?? '');
   const [startImmediately, setStartImmediately] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (batchModalOpen) {
+      setSaveDir(settings?.general.defaultDownloadDir ?? '');
+    }
+  }, [batchModalOpen, settings?.general.defaultDownloadDir]);
 
   if (!batchModalOpen) return null;
 
@@ -22,11 +28,14 @@ export const BatchDownloadModal: React.FC = () => {
   const handleEnqueue = async () => {
     if (validUrls.length === 0) return;
     setSubmitting(true);
+    const trimmedSaveDir = saveDir.trim();
+    const defaultDir = (settings?.general.defaultDownloadDir ?? '').trim();
+    const customSaveDir = trimmedSaveDir && trimmedSaveDir !== defaultDir ? trimmedSaveDir : undefined;
     try {
       await window.novafetch.downloads.enqueueBatch(
         validUrls.map((url) => ({
           url,
-          saveDir: saveDir || undefined,
+          saveDir: customSaveDir,
           engine: 'auto',
           startImmediately,
           origin: 'desktop',

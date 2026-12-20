@@ -237,4 +237,116 @@ describe('Media compatibility matrix & presets', () => {
     expect(copyOpts.videoCodec).toBe('copy');
     expect(copyOpts.audioCodec).toBe('aac');
   });
+
+  it('enforces stricter container/subtitle compatibility and accurate encoder flags', () => {
+    // M4A rejects FLAC; MXF rejects embedded subtitles
+    const badM4a = validateConversionOptions({
+      mode: 'custom',
+      outputFormat: 'm4a',
+      audioCodec: 'flac',
+      hardwareAccel: 'software',
+      allowCpuFallback: true,
+      keepOriginal: true,
+    }, sampleProbe, fakeHwReport);
+    expect(badM4a.valid).toBe(false);
+
+    const badMxfSubs = validateConversionOptions({
+      mode: 'custom',
+      outputFormat: 'mxf',
+      videoCodec: 'mpeg2',
+      audioCodec: 'pcm_s24le',
+      sampleRate: 48000,
+      subtitleMode: 'embed',
+      hardwareAccel: 'software',
+      allowCpuFallback: true,
+      keepOriginal: true,
+    }, sampleProbe, fakeHwReport);
+    expect(badMxfSubs.valid).toBe(false);
+    expect(badMxfSubs.issues.some((i) => i.code === 'SUBTITLES_UNSUPPORTED')).toBe(true);
+
+    // MP4 + AAC with bitDepth=24 should NOT trigger lossy-to-24bit-PCM warning
+    const mp4Aac = validateConversionOptions({
+      mode: 'custom',
+      outputFormat: 'mp4',
+      videoCodec: 'h264',
+      audioCodec: 'aac',
+      bitDepth: 24,
+      hardwareAccel: 'software',
+      allowCpuFallback: true,
+      keepOriginal: true,
+    }, sampleProbe, fakeHwReport);
+    expect(mp4Aac.valid).toBe(true);
+    expect(mp4Aac.issues.some((i) => i.code === 'AUDIO_UPSAMPLE_NOTICE')).toBe(false);
+
+    // Universal hvc1 tag for libx265 on MP4, nv12 for QSV, webvtt for WebM subtitles, non-zero VP8 bitrate
+    const hevcArgs = buildFfmpegArgs({
+      inputPath: 'C:\\in.mp4',
+      tempOutputPath: 'C:\\out.mp4',
+      options: {
+        mode: 'custom',
+        outputFormat: 'mp4',
+        videoCodec: 'hevc',
+        audioCodec: 'aac',
+        hardwareAccel: 'software',
+        allowCpuFallback: true,
+        keepOriginal: true,
+      },
+      probe: sampleProbe,
+      videoEncoder: 'libx265',
+      hardwareAccelerated: false,
+      audioEncoder: 'aac',
+    });
+    expect(hevcArgs).toContain('-tag:v');
+    expect(hevcArgs).toContain('hvc1');
+
+    const qsvArgs = buildFfmpegArgs({
+      inputPath: 'C:\\in.mp4',
+      tempOutputPath: 'C:\\out.mp4',
+      options: {
+        mode: 'custom',
+        outputFormat: 'mp4',
+        videoCodec: 'h264',
+        audioCodec: 'aac',
+        hardwareAccel: 'hardware',
+        allowCpuFallback: true,
+        keepOriginal: true,
+      },
+      probe: sampleProbe,
+      videoEncoder: 'h264_qsv',
+      hardwareAccelerated: true,
+      audioEncoder: 'aac',
+    });
+    expect(qsvArgs).toContain('-pix_fmt');
+    expect(qsvArgs).toContain('nv12');
+
+    const subbedProbe: MediaProbeResult = {
+      ...sampleProbe,
+      streams: [
+        ...sampleProbe.streams,
+        { index: 2, codecType: 'subtitle', codecName: 'subrip', language: 'eng' },
+      ],
+    };
+    const webmArgs = buildFfmpegArgs({
+      inputPath: 'C:\\in.mkv',
+      tempOutputPath: 'C:\\out.webm',
+      options: {
+        mode: 'custom',
+        outputFormat: 'webm',
+        videoCodec: 'vp8',
+        audioCodec: 'opus',
+        subtitleMode: 'embed',
+        hardwareAccel: 'software',
+        allowCpuFallback: true,
+        keepOriginal: true,
+      },
+      probe: subbedProbe,
+      videoEncoder: 'libvpx',
+      hardwareAccelerated: false,
+      audioEncoder: 'libopus',
+    });
+    expect(webmArgs).toContain('webvtt');
+    const bvIndex = webmArgs.indexOf('-b:v');
+    expect(bvIndex).toBeGreaterThan(-1);
+    expect(webmArgs[bvIndex + 1]).not.toBe('0');
+  });
 });

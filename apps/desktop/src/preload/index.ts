@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 function subscribe(channel: string, listener: (payload: unknown) => void): () => void {
   const wrapped = (_event: Electron.IpcRendererEvent, payload: unknown) => listener(payload);
@@ -19,6 +19,14 @@ const api = {
     exportLogs: () => ipcRenderer.invoke('app:exportLogs'),
     readClipboardUrl: () => ipcRenderer.invoke('app:readClipboardUrl'),
     writeClipboard: (text: string) => ipcRenderer.invoke('app:writeClipboard', text),
+    getPathForFile: (file: File) => {
+      try {
+        return webUtils.getPathForFile(file);
+      } catch {
+        return '';
+      }
+    },
+    consumePendingAction: () => ipcRenderer.invoke('app:consumePendingAction'),
   },
   downloads: {
     list: (filter?: { category?: string; search?: string }) => ipcRenderer.invoke('downloads:list', filter),
@@ -99,6 +107,7 @@ const api = {
     onDownloadRemoved: (cb: (jobId: unknown) => void) => subscribe('event:downloadRemoved', cb),
     onDownloadCompleted: (cb: (job: unknown) => void) => subscribe('event:downloadCompleted', cb),
     onConversionUpdated: (cb: (job: unknown) => void) => subscribe('event:conversionUpdated', cb),
+    onConversionRemoved: (cb: (id: unknown) => void) => subscribe('event:conversionRemoved', cb),
     onStatsTick: (cb: (tick: unknown) => void) => subscribe('event:statsTick', cb),
     onBrowserStatus: (cb: (status: unknown) => void) => subscribe('event:browserStatus', cb),
     onClipboardUrlDetected: (cb: (url: unknown) => void) => subscribe('event:clipboardUrlDetected', cb),

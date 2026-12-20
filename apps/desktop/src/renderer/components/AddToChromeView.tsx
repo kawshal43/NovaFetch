@@ -40,7 +40,7 @@ export const AddToChromeView: React.FC = () => {
     void loadInfo();
   }, []);
 
-  const isConnected = statsTick.browserConnected || Boolean(nativeHostStatus?.browserIpc.connectedRecently);
+  const isConnected = statsTick.browserConnected;
   const hostRegistered = Boolean(nativeHostStatus?.registered);
   const hasStoreUrl = Boolean(extInfo?.chromeWebStoreUrl);
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);

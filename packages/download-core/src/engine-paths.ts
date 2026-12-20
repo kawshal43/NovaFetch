@@ -123,7 +123,7 @@ async function probeBinary(
     };
   }
   try {
-    const { stdout } = await execFileAsync(binPath, versionArgs, { timeout: 10000 });
+    const { stdout } = await execFileAsync(binPath, versionArgs, { timeout: 10000, windowsHide: true });
     const firstLine = stdout.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() ?? 'unknown';
     return {
       name,
@@ -185,7 +185,7 @@ export async function atomicReplaceEngineBinary(params: {
   if (process.platform !== 'win32') {
     fs.chmodSync(params.newTempPath, 0o755);
   }
-  const { stdout } = await execFileAsync(params.newTempPath, params.versionArgs, { timeout: 10000 });
+  const { stdout } = await execFileAsync(params.newTempPath, params.versionArgs, { timeout: 10000, windowsHide: true });
   const version = stdout.split(/\r?\n/)[0]?.trim() ?? 'unknown';
 
   fs.mkdirSync(params.userOverrideDir, { recursive: true });

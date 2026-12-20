@@ -35,6 +35,17 @@ export interface NativeHostRegistrationStatus {
   registryKey: string;
 }
 
+export function getDefaultNativeManifestDir(fallbackDir?: string): string {
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(localAppData, APP_BRANDING.name, 'native-messaging');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', APP_BRANDING.name, 'native-messaging');
+  }
+  return fallbackDir ?? path.join(os.homedir(), '.local', 'share', APP_BRANDING.name, 'native-messaging');
+}
+
 export function writeNativeHostManifest(params: {
   manifestDir: string;
   hostExePath: string;

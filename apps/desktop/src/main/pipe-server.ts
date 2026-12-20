@@ -11,6 +11,7 @@ import {
   validateDownloadUrl,
   type NativeMessageResponse,
 } from '@novafetch/shared';
+import type { DownloadJobRecord } from '@novafetch/shared';
 import type { NovaFetchRepository } from '@novafetch/database';
 import type { DownloadController } from '@novafetch/download-core';
 import type { DownloadPopupItem } from './download-popup-manager.js';
@@ -26,6 +27,7 @@ export interface PipeServerOptions {
   onOpenApp: () => void;
   onOpenDownloadDialog?: (item: DownloadPopupItem) => { popupId: string };
   onOpenBatchDialog?: (items: DownloadPopupItem[]) => { popupId: string };
+  onShowJobPopup?: (job: DownloadJobRecord) => void;
   onBrowserPing?: (extensionId: string) => void;
 }
 
@@ -39,6 +41,7 @@ const MAX_LINE_BYTES = 1024 * 1024;
 
 export class SecureNamedPipeServer {
   private server: net.Server | null = null;
+  private readonly activeSockets = new Set<net.Socket>();
   private readonly pipeName: string;
   private readonly sessionToken: string;
   private lastBrowserContactAt: number | null = null;
@@ -50,10 +53,11 @@ export class SecureNamedPipeServer {
       .update(`${os.userInfo().username}:${process.pid}:${Date.now()}`)
       .digest('hex')
       .slice(0, 12);
+    // On Unix/macOS, place the domain socket in os.tmpdir() so sun_path stays well under the 104-byte macOS limit
     this.pipeName =
       process.platform === 'win32'
         ? `\\\\.\\pipe\\${APP_BRANDING.pipePrefix}-${userHash}`
-        : path.join(path.dirname(opts.descriptorPath), `${APP_BRANDING.pipePrefix}-${userHash}.sock`);
+        : path.join(os.tmpdir(), `${APP_BRANDING.pipePrefix}-${userHash}.sock`);
     this.sessionToken = crypto.randomBytes(32).toString('hex');
   }
 
@@ -118,7 +122,10 @@ export class SecureNamedPipeServer {
       pid: process.pid,
       updatedAt: new Date().toISOString(),
     };
-    fs.writeFileSync(this.opts.descriptorPath, JSON.stringify(descriptor, null, 2), { mode: 0o600 });
+    // Write ipc.json atomically via tmp+rename so the Rust native host never reads a partial file
+    const tmpDescPath = `${this.opts.descriptorPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpDescPath, JSON.stringify(descriptor, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpDescPath, this.opts.descriptorPath);
     this.opts.logger.info('pipe-server', `Listening on ${this.pipeName}`);
   }
 
@@ -126,6 +133,12 @@ export class SecureNamedPipeServer {
     if (!this.server) return;
     const srv = this.server;
     this.server = null;
+    for (const sock of this.activeSockets) {
+      try {
+        sock.destroy();
+      } catch {}
+    }
+    this.activeSockets.clear();
     await new Promise<void>((resolve) => srv.close(() => resolve()));
     if (process.platform !== 'win32' && fs.existsSync(this.pipeName)) {
       try {
@@ -144,14 +157,23 @@ export class SecureNamedPipeServer {
   }
 
   private handleConnection(socket: net.Socket): void {
-    let buffer = '';
+    this.activeSockets.add(socket);
+    socket.once('close', () => {
+      this.activeSockets.delete(socket);
+    });
+    // Buffer raw bytes rather than per-chunk UTF-8 strings so multi-byte Sinhala/Unicode sequences never split mid-codepoint
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let handled = false;
     socket.setTimeout(45000);
     socket.on('timeout', () => socket.destroy());
     socket.on('error', () => {});
 
     socket.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('utf8');
-      if (Buffer.byteLength(buffer, 'utf8') > MAX_LINE_BYTES) {
+      if (handled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_LINE_BYTES) {
+        handled = true;
         this.writeResponse(socket, {
           protocolVersion: 1,
           requestId: 'unknown',
@@ -162,10 +184,13 @@ export class SecureNamedPipeServer {
         return;
       }
 
-      const newlineIdx = buffer.indexOf('\n');
+      chunks.push(chunk);
+      const newlineIdx = chunk.indexOf(0x0a); // '\n'
       if (newlineIdx >= 0) {
-        const line = buffer.slice(0, newlineIdx).trim();
-        buffer = buffer.slice(newlineIdx + 1);
+        handled = true;
+        const fullBuf = Buffer.concat(chunks, totalBytes);
+        const fullNewline = fullBuf.indexOf(0x0a);
+        const line = fullBuf.subarray(0, fullNewline >= 0 ? fullNewline : fullBuf.length).toString('utf8').trim();
         void this.processEnvelope(socket, line);
       }
     });
@@ -368,8 +393,11 @@ export class SecureNamedPipeServer {
       }
 
       case 'enqueue_download': {
+        // Security: never allow external browser messages to dictate arbitrary host filesystem saveDir
+        const safePayload = { ...(payload ?? {}) };
+        delete safePayload.saveDir;
         const parsedReq = EnqueueDownloadRequestSchema.parse({
-          ...(payload ?? {}),
+          ...safePayload,
           idempotencyKey: idempotencyKey ?? (typeof payload?.idempotencyKey === 'string' ? payload.idempotencyKey : undefined),
           origin: 'browser-extension',
         });
@@ -377,11 +405,20 @@ export class SecureNamedPipeServer {
         if (job.state === 'unsupported') {
           throw new Error(job.errorMessage || 'Source cannot be handled by NovaFetch');
         }
+        if (parsedReq.showPopup) {
+          this.opts.onShowJobPopup?.(job);
+        }
         return { accepted: true, jobId: job.id, state: job.state, filename: job.filename };
       }
 
       case 'enqueue_batch': {
-        const batch = EnqueueBatchRequestSchema.parse(payload ?? {});
+        const rawItems = Array.isArray(payload?.items) ? (payload.items as Array<Record<string, unknown>>) : [];
+        const sanitizedItems = rawItems.map((it) => {
+          const copy = { ...it };
+          delete copy.saveDir;
+          return copy;
+        });
+        const batch = EnqueueBatchRequestSchema.parse({ items: sanitizedItems });
         const results = [];
         for (const item of batch.items) {
           const job = await this.opts.controller.enqueueDownload({

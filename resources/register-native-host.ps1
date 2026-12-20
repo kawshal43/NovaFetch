@@ -5,6 +5,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$InstDir = [System.IO.Path]::GetFullPath($InstDir).TrimEnd('\')
+# On elevated All-Users installs NSIS expands $LOCALAPPDATA to C:\ProgramData; resolve actual user LocalAppData cleanly
+$resolvedLocalAppData = [Environment]::GetFolderPath('LocalApplicationData')
+if (-not $LocalAppData -or ($LocalAppData -match '(?i)ProgramData' -and $resolvedLocalAppData)) {
+    $LocalAppData = $resolvedLocalAppData
+}
 $exe = Join-Path $InstDir "resources\engines\win-x64\novafetch-native-host.exe"
 $extIdFile = Join-Path $InstDir "resources\extension-id.txt"
 $extId = if (Test-Path $extIdFile) { (Get-Content $extIdFile -Raw).Trim() } else { "fihfdnnodmambpgbhjcnhljleejcddha" }

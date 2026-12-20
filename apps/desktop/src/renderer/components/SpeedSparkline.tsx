@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 import { formatSpeed, type SpeedSample } from '@novafetch/shared';
 
 interface Props {
@@ -8,10 +8,16 @@ interface Props {
 }
 
 export const SpeedSparkline: React.FC<Props> = ({ samples, height = 64, className = '' }) => {
+  const gradientId = useId();
   const width = 300;
-  const data = samples.length > 0 ? samples : [{ timestamp: 0, speedBps: 0 }, { timestamp: 1, speedBps: 0 }];
+  const data =
+    samples.length >= 2
+      ? samples
+      : samples.length === 1
+        ? [samples[0]!, samples[0]!]
+        : [{ timestamp: 0, speedBps: 0 }, { timestamp: 1, speedBps: 0 }];
   const maxVal = Math.max(1024, ...data.map((d) => d.speedBps));
-  const stepX = data.length > 1 ? width / (data.length - 1) : width;
+  const stepX = width / (data.length - 1);
 
   const points = data.map((d, i) => {
     const x = i * stepX;
@@ -37,12 +43,12 @@ export const SpeedSparkline: React.FC<Props> = ({ samples, height = 64, classNam
         aria-label="Measured download speed chart"
       >
         <defs>
-          <linearGradient id="nf-speed-fill" x1="0" y1="0" x2="0" y2="1">
+          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor="#2563eb" stopOpacity="0.28" />
             <stop offset="100%" stopColor="#2563eb" stopOpacity="0.02" />
           </linearGradient>
         </defs>
-        <path d={areaPath} fill="url(#nf-speed-fill)" />
+        <path d={areaPath} fill={`url(#${gradientId})`} />
         <path d={linePath} fill="none" stroke="#2563eb" strokeWidth="1.75" strokeLinejoin="round" strokeLinecap="round" />
       </svg>
     </div>

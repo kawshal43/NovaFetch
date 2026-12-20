@@ -109,6 +109,8 @@ export interface NovaFetchBridge {
     exportLogs: () => Promise<string | null>;
     readClipboardUrl: () => Promise<string | null>;
     writeClipboard: (text: string) => Promise<{ ok: boolean }>;
+    getPathForFile: (file: File) => string;
+    consumePendingAction: () => Promise<string | null>;
   };
   downloads: {
     list: (filter?: { category?: string; search?: string }) => Promise<DownloadJobRecord[]>;
@@ -200,6 +202,7 @@ export interface NovaFetchBridge {
     onDownloadRemoved: (cb: (jobId: string) => void) => () => void;
     onDownloadCompleted: (cb: (job: DownloadJobRecord) => void) => () => void;
     onConversionUpdated: (cb: (job: ConversionJobRecord) => void) => () => void;
+    onConversionRemoved: (cb: (id: string) => void) => () => void;
     onStatsTick: (cb: (tick: StatsTickDto) => void) => () => void;
     onBrowserStatus: (cb: (status: { connected: boolean; extensionId: string; timestamp: string }) => void) => () => void;
     onClipboardUrlDetected: (cb: (url: string) => void) => () => void;

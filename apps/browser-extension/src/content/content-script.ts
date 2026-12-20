@@ -4,7 +4,9 @@ import {
   extractFilenameFromUrl,
   extractYouTubeVideoId,
   formatBytesShort,
+  hostMatchesDomain,
   isSiteExcluded,
+  isSocialFeedHost,
   isYouTubeHost,
   normalizeVideoPageUrl,
   sanitizePageTitleFilename,
@@ -52,6 +54,13 @@ interface QualityOption {
   filename: string;
 }
 
+interface ResolvedMediaTarget {
+  url: string;
+  filename: string;
+  title: string;
+  unresolvedReason?: string;
+}
+
 interface OverlayEntry {
   mediaEl: HTMLMediaElement;
   hostEl: HTMLDivElement;
@@ -63,13 +72,18 @@ interface OverlayEntry {
   menuOpen: boolean;
   pillHovered: boolean;
   loading: boolean;
+  sending: boolean;
   loadedForUrl: string | null;
   lastPlacement: { top: number; left: number; score: number } | null;
-  lastTarget: { url: string; filename: string; title: string } | null;
+  lastTarget: ResolvedMediaTarget | null;
 }
 
 function bootstrapContentScript(): void {
-  const globalWin = window as unknown as { __nfContentInjected?: boolean };
+  const globalWin = window as unknown as {
+    __nfContentInjected?: boolean;
+    __nfCollectMedia?: () => DetectedResource[];
+    __nfGetSelectedLinks?: () => string[];
+  };
   if (globalWin.__nfContentInjected) return;
   globalWin.__nfContentInjected = true;
 
@@ -78,7 +92,12 @@ function bootstrapContentScript(): void {
 
   const overlays = new Map<HTMLMediaElement, OverlayEntry>();
   const analysisCache = new Map<string, AnalyzedPayload>();
+  const inFlightAnalyses = new Map<
+    string,
+    Promise<{ ok?: boolean; data?: AnalyzedPayload; error?: { message?: string } } | undefined>
+  >();
   let tornDown = false;
+  let siteExcluded = false;
   let hiddenForPage = false;
   let floatingEnabled = true;
   let mutationObserver: MutationObserver | null = null;
@@ -86,7 +105,12 @@ function bootstrapContentScript(): void {
   let scrollTrackUntil = 0;
   let scanTimer: ReturnType<typeof setTimeout> | null = null;
   let initialRescanTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastKnownHref = window.location.href;
+  let perfEntryCursor = 0;
+  const stripHash = (href: string): string => {
+    const idx = href.indexOf('#');
+    return idx >= 0 ? href.slice(0, idx) : href;
+  };
+  let lastKnownUrlNoHash = stripHash(window.location.href);
   let hoveredMedia: HTMLMediaElement | null = null;
   const cleanupListeners: Array<() => void> = [];
 
@@ -116,6 +140,9 @@ function bootstrapContentScript(): void {
   function teardown(): void {
     if (tornDown) return;
     tornDown = true;
+    globalWin.__nfContentInjected = false;
+    delete globalWin.__nfCollectMedia;
+    delete globalWin.__nfGetSelectedLinks;
     if (scanTimer) {
       clearTimeout(scanTimer);
       scanTimer = null;
@@ -164,65 +191,373 @@ function bootstrapContentScript(): void {
 
   function queryAllDeep<T extends Element>(selector: string, root: Document | ShadowRoot | Element = document): T[] {
     const found: T[] = [];
-    const visit = (node: Document | ShadowRoot | Element) => {
+    const seen = new Set<Element>();
+    const visit = (node: Document | ShadowRoot | Element, depth: number) => {
+      if (depth > 8) return;
       try {
-        node.querySelectorAll(selector).forEach((el) => found.push(el as T));
-        const all = node.querySelectorAll('*');
-        for (let i = 0; i < all.length; i++) {
-          const sr = all[i]?.shadowRoot;
-          if (sr) visit(sr);
+        node.querySelectorAll(selector).forEach((el) => {
+          if (!seen.has(el)) {
+            seen.add(el);
+            found.push(el as T);
+          }
+        });
+        // Fast path: only inspect custom elements (tag names containing '-') or known shadow hosts instead of scanning every DOM node
+        const rootEl = node instanceof Document ? node.documentElement : node;
+        if (!rootEl) return;
+        const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_ELEMENT);
+        let cur = walker.nextNode();
+        while (cur) {
+          const el = cur as Element;
+          if (el.shadowRoot && !el.hasAttribute('data-novafetch-overlay')) {
+            visit(el.shadowRoot, depth + 1);
+          }
+          cur = walker.nextNode();
         }
       } catch {}
     };
-    visit(root);
+    visit(root, 0);
     return found;
   }
 
   function collectJsonLdVideoUrls(): string[] {
     const urls: string[] = [];
     const scripts = document.querySelectorAll('script[type="application/ld+json"]');
-    const extractFromObj = (val: unknown) => {
+    const isMediaType = (t: unknown): boolean => {
+      if (typeof t === 'string') return /^(VideoObject|AudioObject|MediaObject|Clip|MusicRecording)$/i.test(t);
+      if (Array.isArray(t)) return t.some(isMediaType);
+      return false;
+    };
+    const extractFromObj = (val: unknown, insideMediaObj = false) => {
       if (!val || typeof val !== 'object') return;
       if (Array.isArray(val)) {
-        for (const item of val) extractFromObj(item);
+        for (const item of val) extractFromObj(item, insideMediaObj);
         return;
       }
       const obj = val as Record<string, unknown>;
-      for (const key of ['contentUrl', 'embedUrl', 'url']) {
-        const candidate = obj[key];
-        if (typeof candidate === 'string' && /^https?:\/\//i.test(candidate)) {
-          if (key === 'contentUrl' || /\.(mp4|webm|mov|m3u8|mpd|mp3|m4a)(\?|$)/i.test(candidate)) {
-            urls.push(candidate);
+      const objIsMedia = isMediaType(obj['@type']);
+      const objTypeStr = typeof obj['@type'] === 'string' ? obj['@type'] : '';
+      // Never extract contentUrl/url from ImageObject, Organization, Person, or WebPage logos
+      if (/^(ImageObject|Organization|Person|BreadcrumbList)$/i.test(objTypeStr)) return;
+
+      if (objIsMedia || insideMediaObj) {
+        for (const key of ['contentUrl', 'embedUrl']) {
+          const candidate = obj[key];
+          if (typeof candidate === 'string' && /^https?:\/\//i.test(candidate)) {
+            if (key === 'contentUrl' || /\.(mp4|webm|mov|m3u8|mpd|mp3|m4a)(\?|$)/i.test(candidate)) {
+              urls.push(candidate);
+            }
           }
         }
       }
-      for (const v of Object.values(obj)) {
-        if (v && typeof v === 'object') extractFromObj(v);
+      for (const [k, v] of Object.entries(obj)) {
+        if (k === 'thumbnail' || k === 'image' || k === 'logo' || k === 'publisher' || k === 'author') continue;
+        if (v && typeof v === 'object') extractFromObj(v, objIsMedia || insideMediaObj);
       }
     };
     scripts.forEach((s) => {
       try {
-        if (s.textContent) extractFromObj(JSON.parse(s.textContent));
+        if (s.textContent) extractFromObj(JSON.parse(s.textContent), false);
       } catch {}
     });
     return urls;
   }
 
+  function getComposedParent(node: Node | null): Element | null {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const root = node.getRootNode?.();
+    if (root instanceof ShadowRoot && root.host instanceof Element) {
+      return root.host;
+    }
+    return null;
+  }
+
+  function isDurationOnlyText(text: string): boolean {
+    return /^\d{1,2}(:\d{2}){1,2}$/.test(text.trim());
+  }
+
+  function cleanCardTitle(raw: string | null | undefined, fallback: string): string {
+    const t = (raw || '').replace(/\s+/g, ' ').trim();
+    if (!t || t.length < 2 || isDurationOnlyText(t)) return fallback;
+    return t.slice(0, 120);
+  }
+
+  function extractYouTubePreviewCardTarget(media: HTMLMediaElement): ResolvedMediaTarget | null {
+    const preview = media.closest('ytd-video-preview, ytd-channel-video-player-renderer, ytd-miniplayer');
+    if (!preview) return null;
+
+    const links = Array.from(preview.querySelectorAll<HTMLAnchorElement>('a[href*="/watch"], a[href*="/shorts/"]'));
+    for (const a of links) {
+      const rawHref = a.getAttribute('href');
+      if (!rawHref) continue;
+      let absUrl: string;
+      try {
+        absUrl = new URL(rawHref, window.location.href).toString();
+      } catch {
+        continue;
+      }
+      if (!extractYouTubeVideoId(absUrl)) continue;
+      const cleanUrl = normalizeVideoPageUrl(absUrl);
+      const titleEl = preview.querySelector<HTMLElement>('#video-title, .title, h3, a#video-title-link');
+      const rawTitle = cleanCardTitle(
+        titleEl?.getAttribute('title') ||
+          titleEl?.textContent ||
+          a.getAttribute('title') ||
+          a.getAttribute('aria-label')?.replace(/\s+\d+\s+(second|minute|hour)s?.*$/i, '') ||
+          a.textContent,
+        'YouTube Video',
+      );
+      return {
+        url: cleanUrl,
+        filename: sanitizePageTitleFilename(rawTitle, 'mp4'),
+        title: rawTitle,
+      };
+    }
+    return null;
+  }
+
+  function extractFacebookCardTarget(media: HTMLMediaElement): ResolvedMediaTarget | null {
+    // Walk up ancestor containers to find the single feed unit / reel / modal card owning this <video>
+    let bestSpecific: { url: string; priority: number } | null = null;
+    let cardRoot: Element | null = null;
+    let cur: Element | null = getComposedParent(media);
+    for (let depth = 0; cur && depth < 18; depth++, cur = getComposedParent(cur)) {
+      const videoCount = cur.querySelectorAll('video').length;
+      if (videoCount > 2) break; // Reached outer feed list containing multiple unrelated posts
+      if (
+        cur.matches('[role="article"], [role="dialog"], [data-pagelet*="FeedUnit"], [data-pagelet*="Video"], [data-pagelet*="Reel"]')
+      ) {
+        cardRoot = cur;
+      }
+
+      const anchors = cur.querySelectorAll<HTMLAnchorElement>('a[href]');
+      for (const a of anchors) {
+        const rawHref = a.getAttribute('href');
+        if (!rawHref || rawHref === '#' || rawHref.startsWith('javascript:')) continue;
+        let absUrl: string;
+        try {
+          absUrl = new URL(rawHref, window.location.href).toString();
+        } catch {
+          continue;
+        }
+        const parsed = new URL(absUrl);
+        if (!hostMatchesDomain(parsed.hostname, 'facebook.com') && !hostMatchesDomain(parsed.hostname, 'fb.watch')) {
+          continue;
+        }
+        const p = parsed.pathname;
+        let priority = 0;
+        if (detectKnownVideoPage(absUrl, undefined, false)) {
+          priority = 3; // Direct /reel/, /videos/, /watch/?v=, /video.php?v=, /share/v/, fb.watch
+        } else if (
+          /\/posts\/[^/]+/i.test(p) ||
+          /\/permalink\/\d+/i.test(p) ||
+          (p === '/permalink.php' && parsed.searchParams.has('story_fbid')) ||
+          (p === '/story.php' && parsed.searchParams.has('story_fbid'))
+        ) {
+          priority = 2; // Post permalink containing the video
+        }
+        if (priority > 0 && (!bestSpecific || priority > bestSpecific.priority)) {
+          bestSpecific = { url: normalizeVideoPageUrl(absUrl), priority };
+        }
+      }
+
+      if (bestSpecific && bestSpecific.priority >= 3) {
+        if (!cardRoot) cardRoot = cur;
+        break;
+      }
+      if (cardRoot && bestSpecific) break;
+    }
+
+    if (!bestSpecific) return null;
+    const scope = cardRoot ?? media.parentElement;
+    const msgEl = scope?.querySelector<HTMLElement>(
+      '[data-ad-preview="message"], [data-ad-comet-preview="message"], h2, h3, h4, strong',
+    );
+    const title = cleanCardTitle(msgEl?.textContent, 'Facebook Video');
+    return {
+      url: bestSpecific.url,
+      filename: sanitizePageTitleFilename(title, 'mp4'),
+      title,
+    };
+  }
+
+  function extractInstagramCardTarget(media: HTMLMediaElement): ResolvedMediaTarget | null {
+    let cur: Element | null = getComposedParent(media);
+    for (let depth = 0; cur && depth < 14; depth++, cur = getComposedParent(cur)) {
+      if (cur.querySelectorAll('video').length > 2) break;
+      const anchors = cur.querySelectorAll<HTMLAnchorElement>('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"], a[href*="/tv/"]');
+      for (const a of anchors) {
+        const rawHref = a.getAttribute('href');
+        if (!rawHref) continue;
+        try {
+          const absUrl = new URL(rawHref, window.location.href).toString();
+          if (detectKnownVideoPage(absUrl, undefined, false)) {
+            const titleEl = cur.querySelector<HTMLElement>('h1, h2, header a, span[dir="auto"]');
+            const title = cleanCardTitle(titleEl?.textContent, 'Instagram Video');
+            return {
+              url: normalizeVideoPageUrl(absUrl),
+              filename: sanitizePageTitleFilename(title, 'mp4'),
+              title,
+            };
+          }
+        } catch {}
+      }
+    }
+    return null;
+  }
+
+  function extractTikTokCardTarget(media: HTMLMediaElement): ResolvedMediaTarget | null {
+    let cur: Element | null = getComposedParent(media);
+    for (let depth = 0; cur && depth < 14; depth++, cur = getComposedParent(cur)) {
+      if (cur.querySelectorAll('video').length > 2) break;
+      const anchors = cur.querySelectorAll<HTMLAnchorElement>('a[href*="/video/"]');
+      for (const a of anchors) {
+        const rawHref = a.getAttribute('href');
+        if (!rawHref) continue;
+        try {
+          const absUrl = new URL(rawHref, window.location.href).toString();
+          if (detectKnownVideoPage(absUrl, undefined, false)) {
+            const desc = cur.querySelector<HTMLElement>('[data-e2e="video-desc"], h1, h2');
+            const title = cleanCardTitle(desc?.textContent, 'TikTok Video');
+            return {
+              url: normalizeVideoPageUrl(absUrl),
+              filename: sanitizePageTitleFilename(title, 'mp4'),
+              title,
+            };
+          }
+        } catch {}
+      }
+      // Fallback: TikTok xgwrapper IDs sometimes carry numeric video ID alongside author handle
+      const wrapperWithId = cur.id?.match(/xgwrapper-\d+-(\d{15,22})/);
+      if (wrapperWithId?.[1]) {
+        const authorEl = cur.closest('article, [data-e2e="recommend-list-item-container"]')?.querySelector<HTMLElement>(
+          '[data-e2e="video-author-uniqueid"], a[href^="/@"]',
+        );
+        const handle =
+          authorEl?.getAttribute('href')?.match(/^\/@([^/?#]+)/)?.[1] ||
+          authorEl?.textContent?.trim().replace(/^@/, '');
+        if (handle) {
+          const absUrl = `https://www.tiktok.com/@${encodeURIComponent(handle)}/video/${wrapperWithId[1]}`;
+          const title = cleanCardTitle(`TikTok ${handle}`, 'TikTok Video');
+          return { url: absUrl, filename: sanitizePageTitleFilename(title, 'mp4'), title };
+        }
+      }
+    }
+    return null;
+  }
+
+  function extractTwitterCardTarget(media: HTMLMediaElement): ResolvedMediaTarget | null {
+    // Walk up from media: check quoted-tweet wrapper first before outer article[data-testid="tweet"]
+    let cur: Element | null = getComposedParent(media);
+    for (let depth = 0; cur && depth < 16; depth++, cur = getComposedParent(cur)) {
+      const isTweetBoundary =
+        cur.matches('article[data-testid="tweet"]') ||
+        cur.getAttribute('role') === 'link' ||
+        cur.hasAttribute('data-testid') && cur.getAttribute('data-testid') === 'quoteTweet';
+
+      if (isTweetBoundary) {
+        // Prefer the timestamp link (<a href="/.../status/123"><time>...) inside this tweet boundary
+        const timeLink = cur.querySelector<HTMLAnchorElement>('a[href*="/status/"] time')?.closest<HTMLAnchorElement>('a[href*="/status/"]');
+        const statusLink = timeLink ?? cur.querySelector<HTMLAnchorElement>('a[href*="/status/"]');
+        if (statusLink) {
+          const rawHref = statusLink.getAttribute('href');
+          if (rawHref) {
+            try {
+              const absUrl = new URL(rawHref, window.location.href).toString();
+              if (/\/status\/\d+/i.test(absUrl)) {
+                const tweetText = cur.querySelector<HTMLElement>('[data-testid="tweetText"]');
+                const title = cleanCardTitle(tweetText?.textContent, 'X Video');
+                return {
+                  url: absUrl.replace(/\/(video|photo)\/\d+.*$/i, ''),
+                  filename: sanitizePageTitleFilename(title, 'mp4'),
+                  title,
+                };
+              }
+            } catch {}
+          }
+        }
+        if (cur.matches('article[data-testid="tweet"]')) break;
+      }
+    }
+    return null;
+  }
+
+  function extractRedditCardTarget(media: HTMLMediaElement): ResolvedMediaTarget | null {
+    // Walk through BOTH Shadow DOM and Light DOM to locate shreddit-post / old Reddit .thing / post container
+    let cur: Element | null = getComposedParent(media);
+    for (let depth = 0; cur && depth < 24; depth++, cur = getComposedParent(cur)) {
+      const tag = cur.tagName.toLowerCase();
+      if (tag === 'shreddit-post') {
+        const permalink = cur.getAttribute('permalink') || cur.getAttribute('content-href');
+        if (permalink) {
+          try {
+            const absUrl = new URL(permalink, window.location.origin).toString();
+            const title = cleanCardTitle(cur.getAttribute('post-title'), 'Reddit Video');
+            return { url: absUrl, filename: sanitizePageTitleFilename(title, 'mp4'), title };
+          } catch {}
+        }
+      }
+      const dataPermalink = cur.getAttribute('data-permalink');
+      if (dataPermalink && /\/comments\//i.test(dataPermalink)) {
+        try {
+          const absUrl = new URL(dataPermalink, window.location.origin).toString();
+          const titleEl = cur.querySelector<HTMLElement>('a.title, h1, h2, h3');
+          const title = cleanCardTitle(titleEl?.textContent, 'Reddit Video');
+          return { url: absUrl, filename: sanitizePageTitleFilename(title, 'mp4'), title };
+        } catch {}
+      }
+      if (cur.matches('article, [data-testid="post-container"]')) {
+        const a = cur.querySelector<HTMLAnchorElement>('a[href*="/comments/"]');
+        if (a?.getAttribute('href')) {
+          try {
+            const absUrl = new URL(a.getAttribute('href')!, window.location.origin).toString();
+            const title = cleanCardTitle(cur.querySelector<HTMLElement>('h1, h2, h3')?.textContent || a.textContent, 'Reddit Video');
+            return { url: absUrl, filename: sanitizePageTitleFilename(title, 'mp4'), title };
+          } catch {}
+        }
+      }
+    }
+    return null;
+  }
+
+  function extractSocialFeedCardTarget(media: HTMLMediaElement): ResolvedMediaTarget | null {
+    const host = window.location.hostname.toLowerCase();
+    if (hostMatchesDomain(host, 'youtube.com') || hostMatchesDomain(host, 'youtube-nocookie.com')) {
+      return extractYouTubePreviewCardTarget(media);
+    }
+    if (hostMatchesDomain(host, 'facebook.com')) {
+      return extractFacebookCardTarget(media);
+    }
+    if (hostMatchesDomain(host, 'instagram.com')) {
+      return extractInstagramCardTarget(media);
+    }
+    if (hostMatchesDomain(host, 'tiktok.com')) {
+      return extractTikTokCardTarget(media);
+    }
+    if (hostMatchesDomain(host, 'x.com') || hostMatchesDomain(host, 'twitter.com')) {
+      return extractTwitterCardTarget(media);
+    }
+    if (hostMatchesDomain(host, 'reddit.com')) {
+      return extractRedditCardTarget(media);
+    }
+    return null;
+  }
+
   function collectDomMedia(): DetectedResource[] {
+    if (siteExcluded) return [];
     const results: DetectedResource[] = [];
     const seen = new Set<string>();
     const pageUrl = window.location.href;
     const isTopFrame = window.top === window;
 
-    if (isTopFrame) {
-      const pageRes = detectKnownVideoPage(pageUrl, document.title, STORE_COMPLIANT);
-      if (pageRes) {
-        seen.add(pageRes.url);
-        results.push(pageRes);
-      }
+    // Detect known video pages in BOTH top frame and embedded iframes (YouTube/Vimeo/Dailymotion/Twitch embeds)
+    const pageRes = detectKnownVideoPage(pageUrl, document.title, STORE_COMPLIANT);
+    if (pageRes) {
+      seen.add(pageRes.url);
+      results.push(pageRes);
     }
 
-    const pageYtId = isTopFrame ? extractYouTubeVideoId(pageUrl) : null;
+    const pageYtId = extractYouTubeVideoId(pageUrl);
 
     const pushUrl = (
       rawUrl: string | null | undefined,
@@ -263,6 +598,25 @@ function bootstrapContentScript(): void {
     for (const media of mediaEls) {
       const isAudio = media.tagName.toLowerCase() === 'audio';
       const defaultKind: DetectedResource['kind'] = isAudio ? 'audio' : 'video';
+
+      // Extract per-card social video permalink when browsing feeds (Facebook/Instagram/TikTok/X/Reddit/YouTube)
+      if (!isAudio) {
+        const cardTarget = extractSocialFeedCardTarget(media);
+        if (cardTarget && cardTarget.url && !seen.has(cardTarget.url) && (!STORE_COMPLIANT || !isYouTubeHost(cardTarget.url))) {
+          seen.add(cardTarget.url);
+          results.push({
+            id: `page-card-${seen.size}`,
+            url: cardTarget.url,
+            filename: cardTarget.filename,
+            kind: 'video',
+            mimeType: 'video/mp4',
+            source: 'page',
+            referer: pageUrl,
+            detectedAt: Date.now(),
+          });
+        }
+      }
+
       const rawCandidates: Array<{ url: string | null; mime?: string }> = [
         { url: media.currentSrc },
         { url: media.src },
@@ -290,23 +644,36 @@ function bootstrapContentScript(): void {
       }
     }
 
-    document
-      .querySelectorAll(
-        'meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"], meta[name="twitter:player:stream"]',
-      )
-      .forEach((m) => {
-        const content = m.getAttribute('content');
-        if (content) pushUrl(content, 'dom', 'video/mp4', 'video');
-      });
+    const ogVideoType =
+      document.querySelector('meta[property="og:video:type"]')?.getAttribute('content')?.toLowerCase().trim() || undefined;
+    if (!ogVideoType || (!ogVideoType.startsWith('text/') && ogVideoType !== 'application/x-shockwave-flash')) {
+      document
+        .querySelectorAll(
+          'meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"], meta[name="twitter:player:stream"]',
+        )
+        .forEach((m) => {
+          const content = m.getAttribute('content');
+          if (!content) return;
+          const knownEmbed = detectKnownVideoPage(content, document.title, STORE_COMPLIANT);
+          if (knownEmbed && !seen.has(knownEmbed.url)) {
+            seen.add(knownEmbed.url);
+            results.push(knownEmbed);
+            return;
+          }
+          // Only accept og:video directly if it looks like real media, not an HTML embed URL
+          pushUrl(content, 'dom', ogVideoType);
+        });
+    }
 
     for (const ldUrl of collectJsonLdVideoUrls()) {
-      pushUrl(ldUrl, 'dom', undefined, 'video');
+      pushUrl(ldUrl, 'dom');
     }
 
     try {
       const entries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
-      for (const entry of entries) {
-        if (!entry.name || !/^https?:\/\//i.test(entry.name)) continue;
+      for (let i = perfEntryCursor; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry?.name || !/^https?:\/\//i.test(entry.name)) continue;
         const check = classifyMediaUrl(entry.name, undefined, STORE_COMPLIANT);
         if (!check.eligible || !check.kind) continue;
         // Skip tiny UI sound effects (<15 KB) while keeping HLS/DASH manifests
@@ -322,7 +689,14 @@ function bootstrapContentScript(): void {
     });
 
     const hasAnyVideo = results.some((r) => r.kind === 'video' || r.kind === 'stream');
-    if (isTopFrame && hasBlobVideo && !hasAnyVideo && (!STORE_COMPLIANT || !isYouTubeHost(pageUrl))) {
+    // Never emit bare social feed homepages (e.g. web.facebook.com/, instagram.com/, x.com/home) as downloadable videos
+    if (
+      isTopFrame &&
+      hasBlobVideo &&
+      !hasAnyVideo &&
+      !isSocialFeedHost(pageUrl) &&
+      (!STORE_COMPLIANT || !isYouTubeHost(pageUrl))
+    ) {
       const cleanUrl = normalizeVideoPageUrl(pageUrl);
       if (!seen.has(cleanUrl)) {
         seen.add(cleanUrl);
@@ -342,46 +716,25 @@ function bootstrapContentScript(): void {
     return results;
   }
 
-  function extractYouTubePreviewCardTarget(media: HTMLMediaElement): { url: string; filename: string; title: string } | null {
-    const preview = media.closest('ytd-video-preview');
-    if (!preview) return null;
-
-    // YouTube's inline hover-preview container holds the hovered card's real /watch?v=... or /shorts/... link & title
-    const links = Array.from(preview.querySelectorAll<HTMLAnchorElement>('a[href*="/watch"], a[href*="/shorts/"]'));
-    for (const a of links) {
-      const rawHref = a.getAttribute('href');
-      if (!rawHref) continue;
-      let absUrl: string;
-      try {
-        absUrl = new URL(rawHref, window.location.href).toString();
-      } catch {
-        continue;
-      }
-      if (!extractYouTubeVideoId(absUrl)) continue;
-      const cleanUrl = normalizeVideoPageUrl(absUrl);
-      const rawTitle =
-        a.getAttribute('title')?.trim() ||
-        (a.textContent || '').replace(/\s+/g, ' ').trim() ||
-        a.getAttribute('aria-label')?.replace(/\s+\d+\s+(second|minute|hour)s?.*$/i, '').trim() ||
-        'YouTube Video';
-      return {
-        url: cleanUrl,
-        filename: sanitizePageTitleFilename(rawTitle, 'mp4'),
-        title: rawTitle,
-      };
-    }
-    return null;
-  }
-
-  function getBestDownloadTargetForElement(media: HTMLMediaElement): { url: string; filename: string; title: string } {
-    // 1. Inline hover-preview cards (e.g. YouTube Home / Search / Subscriptions / Sidebar ytd-video-preview)
-    const previewTarget = extractYouTubePreviewCardTarget(media);
-    if (previewTarget) {
-      return previewTarget;
-    }
-
+  function getBestDownloadTargetForElement(media: HTMLMediaElement): ResolvedMediaTarget {
     const pageUrl = window.location.href;
     const knownPage = detectKnownVideoPage(pageUrl, document.title, STORE_COMPLIANT);
+
+    // 1. Check per-card / preview / quoted-tweet / feed-post permalink FIRST
+    const cardTarget = extractSocialFeedCardTarget(media);
+    if (cardTarget) {
+      // On a dedicated watch/reel page where cardTarget resolves to the same URL as pageUrl, prefer page title
+      if (knownPage && cardTarget.url === knownPage.url) {
+        return {
+          url: knownPage.url,
+          filename: knownPage.filename,
+          title: document.title || knownPage.filename,
+        };
+      }
+      return cardTarget;
+    }
+
+    // 2. Canonical known video page URL (YouTube watch/shorts, Facebook watch/reel/videos, Instagram reel, TikTok, etc.)
     if (knownPage) {
       return {
         url: knownPage.url,
@@ -390,6 +743,7 @@ function bootstrapContentScript(): void {
       };
     }
 
+    // 3. Direct non-blob HTTP(S) stream attached to the <video>/<source> element
     const candidates: string[] = [];
     if (media.currentSrc) candidates.push(media.currentSrc);
     if (media.src) candidates.push(media.src);
@@ -407,6 +761,17 @@ function bootstrapContentScript(): void {
         return { url: c, filename: fname, title: document.title || fname };
       }
     }
+
+    // 4. Never fall back to sending a bare social feed homepage (e.g. https://web.facebook.com/) to yt-dlp
+    if (isSocialFeedHost(pageUrl)) {
+      return {
+        url: '',
+        filename: sanitizePageTitleFilename(document.title, 'mp4'),
+        title: 'Feed Video',
+        unresolvedReason: 'Open this video post or reel to download it with NovaFetch.',
+      };
+    }
+
     const fname = sanitizePageTitleFilename(document.title, 'mp4');
     return {
       url: normalizeVideoPageUrl(pageUrl),
@@ -699,13 +1064,11 @@ function bootstrapContentScript(): void {
 
     const pillWidth = 152;
     const pillHeight = 32;
-    // Allow small player letterbox/crop differences while hiding once the video scrolls off the top/bottom
-    const videoScrolledPastTop = rect.top < clipped.top - 42;
-    const desiredTop = Math.max(rect.top, clipped.top) + 10;
-    const desiredLeft = Math.min(rect.right, clipped.right) - pillWidth - 10;
+    // Keep the floating button visible for tall vertical/cropped videos (Reels/Shorts/TikTok) as long as the clipped player is visible
+    const desiredTop = Math.min(Math.max(rect.top, clipped.top) + 10, clipped.bottom - pillHeight - 4);
+    const desiredLeft = Math.max(clipped.left + 4, Math.min(rect.right, clipped.right) - pillWidth - 10);
 
     const anchorVisible =
-      !videoScrolledPastTop &&
       desiredTop >= clipped.top + 2 &&
       desiredTop + pillHeight <= clipped.bottom - 2 &&
       desiredLeft >= clipped.left + 2 &&
@@ -737,11 +1100,20 @@ function bootstrapContentScript(): void {
 
     const pillHeight = 32;
     entry.hostEl.style.display = 'block';
-    if (entry.previewHostEl) {
+    if (entry.previewHostEl && !entry.menuOpen) {
+      // Mount inside previewHostEl while closed so hover never breaks preview, and reparent to body when menu opens so overflow:hidden never clips the menu
+      if (entry.hostEl.parentElement !== entry.previewHostEl && entry.previewHostEl.isConnected) {
+        entry.hostEl.style.position = 'absolute';
+        entry.previewHostEl.appendChild(entry.hostEl);
+      }
       entry.hostEl.style.top = '10px';
       entry.hostEl.style.right = '10px';
       entry.hostEl.style.left = 'auto';
     } else {
+      if (entry.previewHostEl && entry.menuOpen && document.body && entry.hostEl.parentElement !== document.body) {
+        entry.hostEl.style.position = 'fixed';
+        document.body.appendChild(entry.hostEl);
+      }
       entry.hostEl.style.top = `${placement.top}px`;
       entry.hostEl.style.left = `${placement.left}px`;
       entry.hostEl.style.right = 'auto';
@@ -753,6 +1125,12 @@ function bootstrapContentScript(): void {
         entry.menuEl.classList.add('nf-menu-up');
       } else {
         entry.menuEl.classList.remove('nf-menu-up');
+      }
+      // Flip menu left-aligned when pill is near left viewport edge so 248px menu doesn't clip off-screen
+      if (placement.left < 110) {
+        entry.menuEl.classList.add('nf-menu-left');
+      } else {
+        entry.menuEl.classList.remove('nf-menu-left');
       }
     }
   }
@@ -825,7 +1203,7 @@ function bootstrapContentScript(): void {
 
   function renderQualityMenu(
     entry: OverlayEntry,
-    target: { url: string; filename: string; title: string },
+    target: ResolvedMediaTarget,
     analyzed: AnalyzedPayload | undefined,
     isLoading: boolean,
     errMsg?: string,
@@ -838,6 +1216,14 @@ function bootstrapContentScript(): void {
     hdr.textContent = analyzed?.title || target.title || 'Select Video Quality';
     hdr.title = hdr.textContent;
     menu.appendChild(hdr);
+
+    if (target.unresolvedReason || !target.url) {
+      const infoRow = document.createElement('div');
+      infoRow.className = 'nf-menu-status nf-menu-warn';
+      infoRow.textContent = target.unresolvedReason || 'Open this video post or reel to download it.';
+      menu.appendChild(infoRow);
+      return;
+    }
 
     const options = buildQualityOptions(target, analyzed);
     for (const opt of options) {
@@ -866,27 +1252,39 @@ function bootstrapContentScript(): void {
       row.addEventListener('click', (e) => {
         e.stopPropagation();
         e.preventDefault();
+        if (entry.sending) return;
+        entry.sending = true;
         closeMenu(entry);
+        entry.dlBtn.disabled = true;
         entry.dlBtn.textContent = 'Opening...';
+        const clickIdempotencyKey = `ext-click-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         void (async () => {
-          const resp = await safeSendMessage<{ ok?: boolean }>({
-            type: 'OPEN_DOWNLOAD_DIALOG',
-            url: analyzed?.normalizedUrl || target.url,
-            title: analyzed?.title || target.title,
-            filename: opt.filename,
-            qualityLabel: opt.label,
-            formatId: opt.formatId,
-            audioFormatId: opt.audioFormatId,
-            audioOnly: opt.audioOnly,
-            fileSizeBytes: opt.fileSizeBytes,
-            thumbnail: analyzed?.thumbnail,
-            referer: window.location.href,
-          });
-          if (tornDown) return;
-          entry.dlBtn.textContent = resp?.ok ? 'Opened ✓' : 'Open App';
-          setTimeout(() => {
-            if (!tornDown) entry.dlBtn.textContent = 'NovaFetch MP4 ▾';
-          }, 1800);
+          try {
+            const resp = await safeSendMessage<{ ok?: boolean }>({
+              type: 'OPEN_DOWNLOAD_DIALOG',
+              url: analyzed?.normalizedUrl || target.url,
+              title: analyzed?.title || target.title,
+              filename: opt.filename,
+              qualityLabel: opt.label,
+              formatId: opt.formatId,
+              audioFormatId: opt.audioFormatId,
+              audioOnly: opt.audioOnly,
+              fileSizeBytes: opt.fileSizeBytes,
+              thumbnail: analyzed?.thumbnail,
+              referer: window.location.href,
+              idempotencyKey: clickIdempotencyKey,
+            });
+            if (tornDown) return;
+            entry.dlBtn.textContent = resp?.ok ? 'Opened ✓' : 'Open App';
+          } finally {
+            setTimeout(() => {
+              entry.sending = false;
+              if (!tornDown) {
+                entry.dlBtn.disabled = false;
+                entry.dlBtn.textContent = 'NovaFetch MP4 ▾';
+              }
+            }, 1500);
+          }
         })();
       });
 
@@ -913,6 +1311,7 @@ function bootstrapContentScript(): void {
     }
     if (entry.menuOpen) {
       closeMenu(entry);
+      if (entry.previewHostEl) positionOverlay(entry);
       return;
     }
 
@@ -928,6 +1327,12 @@ function bootstrapContentScript(): void {
         ? liveTarget
         : (entry.lastTarget ?? getBestDownloadTargetForElement(entry.mediaEl));
     entry.lastTarget = target;
+
+    if (target.unresolvedReason || !target.url) {
+      renderQualityMenu(entry, target, undefined, false);
+      return;
+    }
+
     const cached = analysisCache.get(target.url);
     if (cached) {
       renderQualityMenu(entry, target, cached, false);
@@ -938,25 +1343,37 @@ function bootstrapContentScript(): void {
     entry.loading = true;
     entry.loadedForUrl = target.url;
 
-    const resp = await safeSendMessage<{ ok?: boolean; data?: AnalyzedPayload; error?: { message?: string } }>({
-      type: 'ANALYZE_MEDIA',
-      url: target.url,
-      referer: window.location.href,
-    });
+    let pending = inFlightAnalyses.get(target.url);
+    if (!pending) {
+      pending = safeSendMessage<{ ok?: boolean; data?: AnalyzedPayload; error?: { message?: string } }>({
+        type: 'ANALYZE_MEDIA',
+        url: target.url,
+        referer: window.location.href,
+      }).finally(() => {
+        inFlightAnalyses.delete(target.url);
+      });
+      inFlightAnalyses.set(target.url, pending);
+    }
+
+    const resp = await pending;
     entry.loading = false;
     if (tornDown || !entry.menuOpen || entry.loadedForUrl !== target.url) return;
 
     if (resp?.ok && resp.data) {
-      analysisCache.set(target.url, resp.data);
+      // Only cache successful, supported analyses so transient failures can be retried
+      if (!resp.data.unsupportedReason) {
+        if (analysisCache.size >= 50) {
+          const oldest = analysisCache.keys().next().value;
+          if (oldest) analysisCache.delete(oldest);
+        }
+        analysisCache.set(target.url, resp.data);
+      }
       renderQualityMenu(entry, target, resp.data, false, resp.data.unsupportedReason);
     } else {
-      renderQualityMenu(
-        entry,
-        target,
-        undefined,
-        false,
-        resp?.error?.message ? 'Click Best Quality above to download' : 'Start NovaFetch to inspect qualities',
-      );
+      const cleanErr = resp?.error?.message
+        ? resp.error.message.slice(0, 120)
+        : 'Start NovaFetch desktop to inspect available qualities.';
+      renderQualityMenu(entry, target, undefined, false, cleanErr);
     }
   }
 
@@ -978,9 +1395,17 @@ function bootstrapContentScript(): void {
     const shadow = hostEl.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');
     style.textContent = `
+      :host {
+        all: initial !important;
+        font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif !important;
+      }
       .nf-wrap {
         position: relative;
         font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+        line-height: 1.3;
+        letter-spacing: normal;
+        text-transform: none;
+        font-size: 12px;
       }
       .nf-pill {
         display: inline-flex;
@@ -1037,6 +1462,10 @@ function bootstrapContentScript(): void {
       .nf-menu.nf-menu-up {
         top: auto;
         bottom: calc(100% + 6px);
+      }
+      .nf-menu.nf-menu-left {
+        right: auto;
+        left: 0;
       }
       .nf-menu-header {
         font-size: 11px;
@@ -1136,7 +1565,10 @@ function bootstrapContentScript(): void {
     shadow.appendChild(style);
     shadow.appendChild(wrap);
 
-    const container = document.fullscreenElement ?? previewHostEl ?? document.body;
+    const fsEl = document.fullscreenElement;
+    // Replaced elements (<video>, <audio>, <iframe>) do not render child elements in fullscreen
+    const canHostInFs = Boolean(fsEl && !['VIDEO', 'AUDIO', 'IFRAME'].includes(fsEl.tagName.toUpperCase()));
+    const container = (canHostInFs ? fsEl : null) ?? previewHostEl ?? document.body;
     if (!container) return;
     container.appendChild(hostEl);
 
@@ -1158,6 +1590,7 @@ function bootstrapContentScript(): void {
       menuOpen: false,
       pillHovered: false,
       loading: false,
+      sending: false,
       loadedForUrl: null,
       lastPlacement: null,
       lastTarget: null,
@@ -1198,16 +1631,60 @@ function bootstrapContentScript(): void {
     positionOverlay(entry);
   }
 
+  function getSelectedLinks(): string[] {
+    const sel = window.getSelection();
+    const urls: string[] = [];
+    if (sel && sel.rangeCount > 0) {
+      for (let i = 0; i < sel.rangeCount; i++) {
+        const range = sel.getRangeAt(i);
+        // Handle single-link text selections where cloneContents() only captures the text node inside <a>
+        const ancestorEl =
+          range.commonAncestorContainer instanceof Element
+            ? range.commonAncestorContainer
+            : range.commonAncestorContainer.parentElement;
+        const enclosingAnchor = ancestorEl?.closest<HTMLAnchorElement>('a[href]');
+        if (enclosingAnchor?.getAttribute('href')) {
+          try {
+            urls.push(new URL(enclosingAnchor.getAttribute('href')!, window.location.href).toString());
+          } catch {}
+        }
+        const container = document.createElement('div');
+        container.appendChild(range.cloneContents());
+        container.querySelectorAll('a[href]').forEach((a) => {
+          const href = (a as HTMLAnchorElement).getAttribute('href');
+          if (href) {
+            try {
+              urls.push(new URL(href, window.location.href).toString());
+            } catch {}
+          }
+        });
+      }
+    }
+    return Array.from(new Set(urls));
+  }
+
+  globalWin.__nfCollectMedia = collectDomMedia;
+  globalWin.__nfGetSelectedLinks = getSelectedLinks;
+
   function scanAndSync(): void {
     if (!isContextValid()) {
       teardown();
       return;
     }
 
-    if (window.location.href !== lastKnownHref) {
-      lastKnownHref = window.location.href;
+    const currentNoHash = stripHash(window.location.href);
+    if (currentNoHash !== lastKnownUrlNoHash) {
+      lastKnownUrlNoHash = currentNoHash;
+      // Advance performance cursor so old SPA page media entries aren't resurrected
+      try {
+        perfEntryCursor = performance.getEntriesByType('resource').length;
+      } catch {}
+      // Reset per-page hide on navigation while honoring site-wide exclusion
+      hiddenForPage = siteExcluded;
       destroyAllOverlays();
     }
+
+    if (siteExcluded) return;
 
     const resources = collectDomMedia();
     if (resources.length > 0) {
@@ -1246,21 +1723,21 @@ function bootstrapContentScript(): void {
 
     const settings = resp?.settings;
     if (settings) {
-      if (isSiteExcluded(window.location.hostname, settings.excludedSites)) {
-        hiddenForPage = true;
-        return;
-      }
+      siteExcluded = isSiteExcluded(window.location.hostname, settings.excludedSites);
+      hiddenForPage = siteExcluded;
       floatingEnabled = settings.floatingButtonEnabled;
     }
 
-    scanAndSync();
-    initialRescanTimer = setTimeout(() => {
-      initialRescanTimer = null;
+    if (!siteExcluded) {
       scanAndSync();
-    }, 1200);
+      initialRescanTimer = setTimeout(() => {
+        initialRescanTimer = null;
+        scanAndSync();
+      }, 1200);
+    }
 
     mutationObserver = new MutationObserver(() => {
-      scheduleScan(300);
+      if (!siteExcluded) scheduleScan(300);
     });
     if (document.body) {
       mutationObserver.observe(document.body, {
@@ -1272,7 +1749,9 @@ function bootstrapContentScript(): void {
     }
 
     for (const evName of ['loadedmetadata', 'loadeddata', 'play', 'playing', 'pause']) {
-      addTrackedListener(document, evName, () => scheduleScan(120), true);
+      addTrackedListener(document, evName, () => {
+        if (!siteExcluded) scheduleScan(120);
+      }, true);
     }
 
     let lastHoverCheck = 0;
@@ -1289,7 +1768,14 @@ function bootstrapContentScript(): void {
         if (now - lastHoverCheck < 60) return;
         lastHoverCheck = now;
         let found: HTMLMediaElement | null = null;
-        for (const el of overlays.keys()) {
+        for (const [el, entry] of overlays.entries()) {
+          // Clear stale pillHovered if pointer moved outside the pill/menu hostEl
+          if (entry.pillHovered && !entry.menuOpen) {
+            const hr = entry.hostEl.getBoundingClientRect();
+            if (e.clientX < hr.left - 4 || e.clientX > hr.right + 4 || e.clientY < hr.top - 4 || e.clientY > hr.bottom + 4) {
+              entry.pillHovered = false;
+            }
+          }
           const r = getEffectiveAnchorElement(el).getBoundingClientRect();
           if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
             found = el;
@@ -1303,6 +1789,17 @@ function bootstrapContentScript(): void {
       },
       { passive: true },
     );
+
+    addTrackedListener(window, 'blur', () => {
+      let changed = false;
+      for (const entry of overlays.values()) {
+        if (entry.pillHovered) {
+          entry.pillHovered = false;
+          changed = true;
+        }
+      }
+      if (changed) repositionAllNow();
+    });
 
     addTrackedListener(
       document,
@@ -1342,6 +1839,7 @@ function bootstrapContentScript(): void {
           const excluded = Array.isArray(next.excludedSites)
             ? isSiteExcluded(window.location.hostname, next.excludedSites)
             : false;
+          siteExcluded = excluded;
           hiddenForPage = excluded;
           floatingEnabled = next.floatingButtonEnabled !== false;
           if (!floatingEnabled || hiddenForPage) {
@@ -1376,21 +1874,7 @@ function bootstrapContentScript(): void {
         return true;
       }
       if (msg.type === 'NF_GET_SELECTED_LINKS') {
-        const sel = window.getSelection();
-        const urls: string[] = [];
-        if (sel && sel.rangeCount > 0) {
-          const container = document.createElement('div');
-          container.appendChild(sel.getRangeAt(0).cloneContents());
-          container.querySelectorAll('a[href]').forEach((a) => {
-            const href = (a as HTMLAnchorElement).getAttribute('href');
-            if (href) {
-              try {
-                urls.push(new URL(href, window.location.href).toString());
-              } catch {}
-            }
-          });
-        }
-        sendResponse({ urls: Array.from(new Set(urls)) });
+        sendResponse({ urls: getSelectedLinks() });
         return true;
       }
       return false;

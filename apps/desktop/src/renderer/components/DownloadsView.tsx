@@ -261,18 +261,20 @@ export const DownloadsView: React.FC = () => {
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     const files = Array.from(e.dataTransfer.files);
+    let handledTorrent = false;
     for (const f of files) {
-      const filePath = (f as File & { path?: string }).path;
+      const filePath = window.novafetch.app.getPathForFile(f) || (f as File & { path?: string }).path || '';
       if (filePath && filePath.toLowerCase().endsWith('.torrent')) {
+        handledTorrent = true;
         try {
           await window.novafetch.downloads.enqueueTorrent(filePath);
           pushToast('success', 'Torrent added', f.name);
         } catch (err) {
           pushToast('error', 'Failed to add torrent', err instanceof Error ? err.message : String(err));
         }
-        return;
       }
     }
+    if (handledTorrent) return;
     const text = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
     if (text) {
       const firstLine = text.split(/\r?\n/).find((l) => !l.startsWith('#') && l.trim().length > 0);
@@ -283,9 +285,13 @@ export const DownloadsView: React.FC = () => {
   };
 
   const renderActions = (job: DownloadJobRecord) => {
-    const canPause = isActiveDownloadState(job.state) || job.state === 'queued';
+    const canPause =
+      job.state === 'queued' ||
+      job.state === 'connecting' ||
+      job.state === 'downloading' ||
+      job.state === 'retrying';
     const canResume = job.state === 'paused' || job.state === 'interrupted';
-    const canRetry = job.state === 'failed' || job.state === 'cancelled';
+    const canRetry = job.state === 'failed' || job.state === 'cancelled' || job.state === 'unsupported';
 
     return (
       <div className="flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
@@ -605,6 +611,7 @@ export const DownloadsView: React.FC = () => {
             <div
               key={job.id}
               onClick={() => setSelectedJobId(job.id)}
+              onDoubleClick={() => void window.novafetch.popup.openJobProgress(job.id)}
               className={`p-3.5 rounded-lg border transition-colors cursor-pointer bg-white dark:bg-slate-900 ${
                 selectedJobId === job.id
                   ? 'border-blue-500 ring-1 ring-blue-500/30'
@@ -613,9 +620,17 @@ export const DownloadsView: React.FC = () => {
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <CategoryIcon category={job.category} />
+                  {job.thumbnail ? (
+                    <img
+                      src={job.thumbnail}
+                      alt=""
+                      className="w-9 h-6 rounded object-cover shrink-0 bg-slate-200 dark:bg-slate-800"
+                    />
+                  ) : (
+                    <CategoryIcon category={job.category} />
+                  )}
                   <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-slate-900 dark:text-slate-100 truncate">
+                    <div className="text-[13px] font-medium text-slate-900 dark:text-slate-100 truncate" title={job.filename}>
                       {job.filename}
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
@@ -625,6 +640,12 @@ export const DownloadsView: React.FC = () => {
                 </div>
                 <StateBadge state={job.state} />
               </div>
+
+              {job.errorMessage && (job.state === 'failed' || job.state === 'unsupported') && (
+                <div className="mt-2 text-[11px] text-red-600 dark:text-red-400 truncate" title={job.errorMessage}>
+                  {job.errorMessage}
+                </div>
+              )}
 
               <div className="relative mt-3 h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                 {isRowIndeterminate(job) ? (

@@ -63,11 +63,33 @@ describe('Chrome Extension Media Detector & Policy Guards', () => {
 
     // Reject bare Facebook Watch homepage & SoundCloud reserved pages
     expect(detectKnownVideoPage('https://www.facebook.com/watch/', 'Facebook video | Facebook', false)).toBeNull();
+    expect(detectKnownVideoPage('https://web.facebook.com/watch/shows/', 'Shows | Facebook', false)).toBeNull();
+    expect(detectKnownVideoPage('https://web.facebook.com/', '(20+) Facebook', false)).toBeNull();
     expect(detectKnownVideoPage('https://www.facebook.com/watch/?v=123456', 'Cool Clip', false)?.kind).toBe('video');
+    expect(detectKnownVideoPage('https://web.facebook.com/reel/9876543210/?s=single_unit&__cft__[0]=abc', '(20+) Cool Reel | Facebook', false)?.url).toBe('https://web.facebook.com/reel/9876543210/?s=single_unit');
+    expect(detectKnownVideoPage('https://web.facebook.com/video.php?v=11223344', '(5+) Video | Facebook', false)?.kind).toBe('video');
+    expect(detectKnownVideoPage('https://mbasic.facebook.com/somepage/videos/99887766/', 'Page Video', false)?.kind).toBe('video');
+    expect(detectKnownVideoPage('https://www.instagram.com/creatorname/reel/C8AbCdEf123/', 'Reel', false)?.kind).toBe('video');
+    expect(detectKnownVideoPage('https://old.reddit.com/r/videos/comments/abc123/cool_clip/', 'Cool Clip', false)?.kind).toBe('video');
+    expect(detectKnownVideoPage('https://sh.reddit.com/r/videos/s/xyz9876', 'Shared Clip', false)?.kind).toBe('video');
+    expect(detectKnownVideoPage('https://www.youtube-nocookie.com/embed/jNQXAC9IVRw', 'Zoo', false)?.kind).toBe('video');
+    expect(detectKnownVideoPage('https://vm.tiktok.com/ZM8AbCdEf/', 'TikTok Clip', false)?.kind).toBe('video');
+    expect(detectKnownVideoPage('https://mobile.x.com/user/status/1234567890', 'X Video', false)?.kind).toBe('video');
+    expect(detectKnownVideoPage('https://dai.ly/x8abcde', 'Dailymotion Clip', false)?.kind).toBe('video');
     expect(detectKnownVideoPage('https://soundcloud.com/discover/sets', 'Discover', false)).toBeNull();
+    expect(detectKnownVideoPage('https://soundcloud.com/forss/tracks', 'Forss Tracks', false)).toBeNull();
 
     // Still excluded when storeCompliant = true (Chrome Web Store ZIP build)
     expect(detectKnownVideoPage('https://www.youtube.com/watch?v=3kfkGpk_IG8', 'Test', true)).toBeNull();
+    expect(detectKnownVideoPage('https://www.youtube-nocookie.com/embed/jNQXAC9IVRw', 'Test', true)).toBeNull();
+  });
+
+  it('rejects Facebook/Instagram DASH byte-range chunks, cmfv/cmfa segments, and image/html false positives', () => {
+    expect(classifyMediaUrl('https://video.fbcdn.net/v/t42/clip.mp4?bytestart=0&byteend=65535', 'video/mp4', false).eligible).toBe(false);
+    expect(classifyMediaUrl('https://cdn.example.com/stream/video.cmfv', 'video/mp4', false).eligible).toBe(false);
+    expect(classifyMediaUrl('https://cdn.example.com/logo.png', undefined, false, { defaultKind: 'video' }).eligible).toBe(false);
+    expect(classifyMediaUrl('https://cdn.example.com/embed.html', undefined, false, { defaultKind: 'video' }).eligible).toBe(false);
+    expect(sanitizePageTitleFilename('(20+) Cool Facebook Video | Facebook', 'mp4')).toBe('Cool Facebook Video.mp4');
   });
 
   it('rejects blob URLs, segments, UI sound effects, DoubleClick ad videos, and login background loops', () => {

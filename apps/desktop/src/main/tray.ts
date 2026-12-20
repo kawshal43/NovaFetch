@@ -12,6 +12,7 @@ export interface TrayActions {
 
 export class NovaFetchTray {
   private tray: Tray | null = null;
+  private lastActiveCount = -1;
 
   constructor(private readonly iconPath: string, private readonly actions: TrayActions) {}
 
@@ -28,7 +29,7 @@ export class NovaFetchTray {
     this.tray.setToolTip(APP_BRANDING.displayName);
     this.tray.on('click', () => {
       const win = this.actions.getWindow();
-      if (!win) return;
+      if (!win || win.isDestroyed()) return;
       if (win.isMinimized()) win.restore();
       win.show();
       win.focus();
@@ -38,6 +39,8 @@ export class NovaFetchTray {
 
   public rebuildMenu(activeCount: number): void {
     if (!this.tray) return;
+    if (activeCount === this.lastActiveCount) return;
+    this.lastActiveCount = activeCount;
     this.tray.setToolTip(
       activeCount > 0
         ? `${APP_BRANDING.displayName} (${activeCount} active)`
@@ -48,7 +51,7 @@ export class NovaFetchTray {
         label: `Open ${APP_BRANDING.name}`,
         click: () => {
           const win = this.actions.getWindow();
-          if (win) {
+          if (win && !win.isDestroyed()) {
             if (win.isMinimized()) win.restore();
             win.show();
             win.focus();

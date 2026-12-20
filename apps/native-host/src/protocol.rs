@@ -118,13 +118,17 @@ pub fn read_native_frame<R: Read>(reader: &mut R) -> Result<Value, FrameError> {
 
 /// Writes a single 4-byte little-endian length-prefixed Native Messaging frame.
 pub fn write_native_frame<W: Write>(writer: &mut W, response: &NativeResponse) -> io::Result<()> {
-    let bytes = serde_json::to_vec(response)
+    let mut bytes = serde_json::to_vec(response)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     if bytes.len() > MAX_NATIVE_MESSAGE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Response exceeds 1 MiB Native Messaging limit",
-        ));
+        // Send a structured error frame instead of dropping the response silently
+        let fallback = NativeResponse::err(
+            response.request_id.clone(),
+            "RESPONSE_TOO_LARGE",
+            format!("Response size {} exceeds 1 MiB Chrome Native Messaging ceiling", bytes.len()),
+        );
+        bytes = serde_json::to_vec(&fallback)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     }
     let len_prefix = (bytes.len() as u32).to_le_bytes();
     writer.write_all(&len_prefix)?;

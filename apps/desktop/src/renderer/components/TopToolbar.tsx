@@ -1,5 +1,7 @@
 import React from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   ClipboardPaste,
   LayoutGrid,
   List,
@@ -21,6 +23,7 @@ export const TopToolbar: React.FC = () => {
     searchQuery,
     setSearchQuery,
     sortBy,
+    sortDir,
     setSort,
     viewMode,
     setViewMode,
@@ -148,18 +151,32 @@ export const TopToolbar: React.FC = () => {
           )}
         </div>
 
-        <select
-          aria-label="Sort downloads"
-          value={sortBy}
-          onChange={(e) => setSort(e.target.value as SortField, 'desc')}
-          className="px-2 py-1.5 text-[12px] rounded-md bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer"
-        >
-          <option value="createdAt">Sort: Date</option>
-          <option value="filename">Sort: Name</option>
-          <option value="totalBytes">Sort: Size</option>
-          <option value="progress">Sort: Progress</option>
-          <option value="speedBps">Sort: Speed</option>
-        </select>
+        <div className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-100 dark:bg-slate-900">
+          <select
+            aria-label="Sort downloads"
+            value={sortBy}
+            onChange={(e) => {
+              const field = e.target.value as SortField;
+              setSort(field, field === 'filename' ? 'asc' : 'desc');
+            }}
+            className="px-2 py-1.5 text-[12px] bg-transparent text-slate-700 dark:text-slate-300 cursor-pointer focus:outline-none"
+          >
+            <option value="createdAt">Sort: Date</option>
+            <option value="filename">Sort: Name</option>
+            <option value="totalBytes">Sort: Size</option>
+            <option value="progress">Sort: Progress</option>
+            <option value="speedBps">Sort: Speed</option>
+          </select>
+          <button
+            type="button"
+            aria-label={`Sort direction: ${sortDir === 'asc' ? 'ascending' : 'descending'}`}
+            title={sortDir === 'asc' ? 'Ascending (click to reverse)' : 'Descending (click to reverse)'}
+            onClick={() => setSort(sortBy, sortDir === 'asc' ? 'desc' : 'asc')}
+            className="px-1.5 py-1.5 border-l border-slate-200 dark:border-slate-800 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            {sortDir === 'asc' ? <ArrowUp className="w-3.5 h-3.5" /> : <ArrowDown className="w-3.5 h-3.5" />}
+          </button>
+        </div>
 
         <div className="inline-flex rounded-md border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-100 dark:bg-slate-900">
           <button

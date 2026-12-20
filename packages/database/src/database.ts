@@ -8,7 +8,7 @@ export type SqlParam = string | number | bigint | Uint8Array | null;
 export class NovaFetchDatabase {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
-  private inTransaction = false;
+  private txDepth = 0;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
@@ -62,11 +62,25 @@ export class NovaFetchDatabase {
   }
 
   public transaction<T>(fn: () => T): T {
-    if (this.inTransaction) {
-      return fn();
+    if (this.txDepth > 0) {
+      const sp = `nf_sp_${++this.txDepth}`;
+      this.db.exec(`SAVEPOINT ${sp};`);
+      try {
+        const result = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp};`);
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp};`);
+          this.db.exec(`RELEASE SAVEPOINT ${sp};`);
+        } catch {}
+        throw err;
+      } finally {
+        this.txDepth = Math.max(0, this.txDepth - 1);
+      }
     }
-    this.inTransaction = true;
     this.db.exec('BEGIN IMMEDIATE;');
+    this.txDepth = 1;
     try {
       const result = fn();
       this.db.exec('COMMIT;');
@@ -79,7 +93,7 @@ export class NovaFetchDatabase {
       }
       throw err;
     } finally {
-      this.inTransaction = false;
+      this.txDepth = 0;
     }
   }
 

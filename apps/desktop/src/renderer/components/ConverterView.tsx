@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Cpu,
@@ -66,12 +66,24 @@ export const ConverterView: React.FC = () => {
   const [sampleRate, setSampleRate] = useState<number>(48000);
   const [channels, setChannels] = useState<number>(2);
   const [bitDepth, setBitDepth] = useState<16 | 24>(24);
+  const [proresProfile, setProresProfile] = useState<ConversionOptions['proresProfile']>(undefined);
+  const [dnxhdProfile, setDnxhdProfile] = useState<string | undefined>(undefined);
+  const [mxfBroadcastProfile, setMxfBroadcastProfile] = useState<ConversionOptions['mxfBroadcastProfile']>(undefined);
+  const [videoBitrateKbps, setVideoBitrateKbps] = useState<number | undefined>(undefined);
+  const [encoderPreset, setEncoderPreset] = useState<string | undefined>(undefined);
   const [hwAccel, setHwAccel] = useState<HardwareAccelPreference>(settings?.media.hardwareAccel ?? 'auto');
   const [allowFallback, setAllowFallback] = useState<boolean>(settings?.media.allowCpuFallback ?? true);
   const [keepOriginal, setKeepOriginal] = useState<boolean>(true);
   const [outputDir, setOutputDir] = useState<string>(settings?.general.defaultDownloadDir ?? '');
+  const outputDirEditedRef = useRef(false);
   const [customPresetName, setCustomPresetName] = useState<string>('');
   const [probingHw, setProbingHw] = useState(false);
+
+  useEffect(() => {
+    if (!outputDirEditedRef.current && settings?.general.defaultDownloadDir) {
+      setOutputDir(settings.general.defaultDownloadDir);
+    }
+  }, [settings?.general.defaultDownloadDir]);
 
   const rule = CONTAINER_COMPATIBILITY_MATRIX[outputFormat];
   const audioOnly = isAudioOnlyFormat(outputFormat);
@@ -92,6 +104,11 @@ export const ConverterView: React.FC = () => {
     if (p.options.sampleRate !== undefined) setSampleRate(p.options.sampleRate);
     if (p.options.channels !== undefined) setChannels(p.options.channels);
     if (p.options.bitDepth !== undefined) setBitDepth(p.options.bitDepth);
+    setProresProfile(p.options.proresProfile);
+    setDnxhdProfile(p.options.dnxhdProfile);
+    setMxfBroadcastProfile(p.options.mxfBroadcastProfile);
+    setVideoBitrateKbps(p.options.videoBitrateKbps);
+    setEncoderPreset(p.options.encoderPreset);
     setHwAccel(p.options.hardwareAccel);
     setKeepOriginal(p.options.keepOriginal);
   };
@@ -107,6 +124,13 @@ export const ConverterView: React.FC = () => {
     }
   };
 
+  const isPcmOutput =
+    audioCodec === 'pcm_s24le' ||
+    audioCodec === 'pcm_s24be' ||
+    audioCodec === 'pcm_s16le' ||
+    outputFormat === 'wav' ||
+    outputFormat === 'aiff';
+
   const buildOptions = (): ConversionOptions => ({
     mode,
     presetId: selectedPresetId !== 'custom' ? selectedPresetId : undefined,
@@ -117,11 +141,16 @@ export const ConverterView: React.FC = () => {
     resolution: audioOnly ? undefined : resolution,
     fps: audioOnly ? undefined : fps === 'original' ? 'original' : Number(fps),
     constantFrameRate: audioOnly ? undefined : cfr,
-    crf: audioOnly ? undefined : crf,
+    crf: audioOnly || videoBitrateKbps ? undefined : crf,
+    videoBitrateKbps: audioOnly ? undefined : videoBitrateKbps,
+    encoderPreset: audioOnly ? undefined : encoderPreset,
+    proresProfile: audioOnly ? undefined : proresProfile,
+    dnxhdProfile: audioOnly ? undefined : dnxhdProfile,
+    mxfBroadcastProfile: audioOnly ? undefined : mxfBroadcastProfile,
     audioBitrateKbps: audioBitrate,
     sampleRate,
     channels,
-    bitDepth,
+    bitDepth: isPcmOutput ? bitDepth : undefined,
     fastStart: rule.supportsFastStart,
     hardwareAccel: hwAccel,
     allowCpuFallback: allowFallback,
@@ -130,7 +159,29 @@ export const ConverterView: React.FC = () => {
 
   const validation = useMemo(
     () => validateConversionOptions(buildOptions(), files[0]?.probe, hwReport ?? undefined),
-    [mode, outputFormat, videoCodec, audioCodec, resolution, fps, cfr, crf, audioBitrate, sampleRate, channels, bitDepth, hwAccel, allowFallback, files, hwReport],
+    [
+      mode,
+      outputFormat,
+      videoCodec,
+      audioCodec,
+      resolution,
+      fps,
+      cfr,
+      crf,
+      videoBitrateKbps,
+      encoderPreset,
+      proresProfile,
+      dnxhdProfile,
+      mxfBroadcastProfile,
+      audioBitrate,
+      sampleRate,
+      channels,
+      bitDepth,
+      hwAccel,
+      allowFallback,
+      files,
+      hwReport,
+    ],
   );
 
   const addFilePaths = async (paths: string[]) => {
@@ -162,7 +213,7 @@ export const ConverterView: React.FC = () => {
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     const dropped = Array.from(e.dataTransfer.files)
-      .map((f) => (f as File & { path?: string }).path)
+      .map((f) => window.novafetch.app.getPathForFile(f) || (f as File & { path?: string }).path || '')
       .filter((p): p is string => Boolean(p));
     if (dropped.length > 0) await addFilePaths(dropped);
   };
@@ -183,20 +234,31 @@ export const ConverterView: React.FC = () => {
     }
 
     const opts = buildOptions();
+    let queuedCount = 0;
+    const remaining: QueuedInputFile[] = [];
     for (const f of files) {
-      if (f.probeError) continue;
+      if (f.probeError) {
+        remaining.push(f);
+        continue;
+      }
       try {
         await window.novafetch.converter.enqueue({
           inputPath: f.path,
           outputDir: targetDir,
           options: opts,
         });
+        queuedCount++;
       } catch (err) {
+        remaining.push(f);
         pushToast('error', `Failed to queue ${f.name}`, err instanceof Error ? err.message : String(err));
       }
     }
-    pushToast('success', `Queued ${files.length} file${files.length > 1 ? 's' : ''} for conversion`);
-    setFiles([]);
+    if (queuedCount > 0) {
+      pushToast('success', `Queued ${queuedCount} file${queuedCount > 1 ? 's' : ''} for conversion`);
+      setFiles(remaining);
+    } else {
+      pushToast('warning', 'No valid media files were queued', 'Remove files with probe errors before converting.');
+    }
   };
 
   const handleSaveCustomPreset = async () => {
@@ -546,7 +608,10 @@ export const ConverterView: React.FC = () => {
               <input
                 type="text"
                 value={outputDir}
-                onChange={(e) => setOutputDir(e.target.value)}
+                onChange={(e) => {
+                  outputDirEditedRef.current = true;
+                  setOutputDir(e.target.value);
+                }}
                 placeholder="Output directory"
                 className="flex-1 px-2.5 py-1.5 rounded bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
               />
@@ -554,7 +619,10 @@ export const ConverterView: React.FC = () => {
                 type="button"
                 onClick={async () => {
                   const picked = await window.novafetch.app.selectDirectory(outputDir);
-                  if (picked) setOutputDir(picked);
+                  if (picked) {
+                    outputDirEditedRef.current = true;
+                    setOutputDir(picked);
+                  }
                 }}
                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 cursor-pointer"
               >

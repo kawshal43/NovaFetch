@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { CalendarClock, Plus, Trash2 } from 'lucide-react';
-import type { ScheduledJob } from '@novafetch/shared';
+import { type ScheduledJob, validateDownloadUrl } from '@novafetch/shared';
 import { useAppStore } from '../store/useAppStore';
 
 const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -19,20 +19,39 @@ export const SchedulerView: React.FC = () => {
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
-    await window.novafetch.scheduler.save({
-      id: `sched-${Date.now()}`,
-      name: name.trim(),
-      enabled: true,
-      action,
-      cronOrTime: time,
-      daysOfWeek: days.length > 0 ? days : [0, 1, 2, 3, 4, 5, 6],
-      targetUrl: action === 'enqueue_url' ? targetUrl.trim() : undefined,
-      lastRunAt: null,
-      nextRunAt: null,
-    });
-    await refreshSchedules();
-    pushToast('success', 'Schedule created', `${name} at ${time}`);
+    if (!name.trim()) {
+      pushToast('warning', 'Enter a schedule name');
+      return;
+    }
+    if (!/^\d{2}:\d{2}$/.test(time)) {
+      pushToast('warning', 'Enter a valid 24-hour time (HH:MM)');
+      return;
+    }
+    if (action === 'enqueue_url') {
+      const check = validateDownloadUrl(targetUrl);
+      if (!check.valid) {
+        pushToast('error', 'Invalid schedule URL', check.reason ?? 'Enter a valid HTTP, HTTPS, FTP, or magnet URL.');
+        return;
+      }
+    }
+    try {
+      await window.novafetch.scheduler.save({
+        id: `sched-${Date.now()}`,
+        name: name.trim(),
+        enabled: true,
+        action,
+        cronOrTime: time,
+        daysOfWeek: days.length > 0 ? days : [0, 1, 2, 3, 4, 5, 6],
+        targetUrl: action === 'enqueue_url' ? targetUrl.trim() : undefined,
+        lastRunAt: null,
+        nextRunAt: null,
+      });
+      await refreshSchedules();
+      if (action === 'enqueue_url') setTargetUrl('');
+      pushToast('success', 'Schedule created', `${name.trim()} at ${time}`);
+    } catch (err) {
+      pushToast('error', 'Could not save schedule', err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (

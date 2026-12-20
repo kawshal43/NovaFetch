@@ -49,7 +49,7 @@ export const CONTAINER_COMPATIBILITY_MATRIX: Record<OutputFormat, ContainerRule>
     format: 'mov',
     audioOnly: false,
     allowedVideoCodecs: ['copy', 'h264', 'hevc', 'prores', 'dnxhd', 'dnxhr', 'mpeg2'],
-    allowedAudioCodecs: ['copy', 'aac', 'mp3', 'pcm_s16le', 'pcm_s24le', 'flac'],
+    allowedAudioCodecs: ['copy', 'aac', 'mp3', 'pcm_s16le', 'pcm_s24le'],
     defaultVideoCodec: 'prores',
     defaultAudioCodec: 'pcm_s24le',
     supportsFastStart: true,
@@ -145,7 +145,7 @@ export const CONTAINER_COMPATIBILITY_MATRIX: Record<OutputFormat, ContainerRule>
     format: 'm4a',
     audioOnly: true,
     allowedVideoCodecs: [],
-    allowedAudioCodecs: ['copy', 'aac', 'flac'],
+    allowedAudioCodecs: ['copy', 'aac'],
     defaultAudioCodec: 'aac',
     supportsFastStart: true,
     remuxableVideoCodecs: [],
@@ -319,7 +319,30 @@ export function validateConversionOptions(
     }
   }
 
-  if (options.bitDepth === 24 && probe?.audioStream) {
+  // Reject audio-only inputs targeted at video containers
+  if (!isAudioOut && probe && !probe.videoStream) {
+    issues.push({
+      severity: 'error',
+      code: 'NO_VIDEO_STREAM',
+      message: `Input file contains no video stream and cannot be converted to video format "${options.outputFormat.toUpperCase()}". Choose an audio format instead.`,
+    });
+  }
+
+  // Reject embedded subtitles on containers that do not support them in FFmpeg
+  if (!isAudioOut && options.subtitleMode === 'embed' && (options.outputFormat === 'mxf' || options.outputFormat === 'avi')) {
+    issues.push({
+      severity: 'error',
+      code: 'SUBTITLES_UNSUPPORTED',
+      message: `Container "${options.outputFormat.toUpperCase()}" does not support embedded text subtitles. Set subtitle mode to None or Sidecar.`,
+    });
+  }
+
+  const effectiveAudioCodec = options.audioCodec ?? rule.defaultAudioCodec;
+  const is24BitPcmTarget =
+    effectiveAudioCodec === 'pcm_s24le' ||
+    effectiveAudioCodec === 'pcm_s24be' ||
+    ((options.outputFormat === 'wav' || options.outputFormat === 'aiff') && options.bitDepth === 24);
+  if (is24BitPcmTarget && probe?.audioStream) {
     const lossyAudio = ['aac', 'mp3', 'opus', 'vorbis', 'ac3', 'eac3'].includes(probe.audioStream.codecName.toLowerCase());
     if (lossyAudio) {
       issues.push({

@@ -19,7 +19,9 @@ const FILE_EXT_RE = /\.(zip|rar|7z|tar|gz|pdf|iso|exe|msi|docx?|xlsx?|pptx?|apk|
 
 // Avoid treating individual HLS/DASH/MSE media segments, ad clips, or UI sound effects as standalone downloadable media
 const SEGMENT_URL_RE =
-  /(\/(seg|segment|chunk|frag|part)([_-]?\d+)?\.(ts|m4s|mp4|aac|cmf[va])(\?|$))|(\.m4s(\?|$))|(init[-_]?\d*\.mp4(\?|$))|(\.ts(\?|$))|(googlevideo\.com\/videoplayback)|([?&](sq|range|segment|chunk)=)/i;
+  /(\/(seg|segment|chunk|frag|part)([_-]?\d+)?\.(ts|m4s|mp4|aac|cmf[va])(\?|$))|(\.(m4s|cmf[va])(\?|$))|(init[-_]?\d*\.mp4(\?|$))|(\.ts(\?|$))|(googlevideo\.com\/videoplayback)|([?&](sq|range|segment|chunk|bytestart|byteend)=)/i;
+
+const NON_MEDIA_EXT_RE = /\.(jpe?g|png|gif|webp|svg|ico|bmp|avif|css|mjs|cjs|js|json|xml|html?|php|asp|aspx|woff2?|ttf|eot)(\?|$)/i;
 
 const WIKI_HTML_PAGE_RE = /\/wiki\/(File|Special|TimedText|Category|Help|Template|Talk):/i;
 
@@ -30,7 +32,7 @@ const GENERIC_CDN_STEM_RE =
   /^(large|medium|small|tiny|hd|sd|uhd|fhd|preview|video|audio|stream|media|file|clip|movie|source|master|manifest|playlist|index|playback\d*|default|output|download|\d{3,4}p)$/i;
 
 const GENERIC_PAGE_TITLE_RE =
-  /^(youtube|vimeo|tiktok(\s*-\s*make your day)?|dailymotion|twitch|instagram|facebook(\s+video)?|x|twitter|soundcloud|ted|magnific|freepik|video|audio)$/i;
+  /^(youtube|vimeo|tiktok(\s*-\s*make your day)?|dailymotion|twitch|instagram|facebook(\s+video)?|x|twitter|reddit|soundcloud|ted|magnific|freepik|video|audio)$/i;
 
 const SOUNDCLOUD_RESERVED_PATHS = new Set([
   'discover',
@@ -55,20 +57,67 @@ const SOUNDCLOUD_RESERVED_PATHS = new Set([
   'popular',
 ]);
 
+const SOUNDCLOUD_PROFILE_TABS = new Set([
+  'tracks',
+  'popular-tracks',
+  'albums',
+  'sets',
+  'reposts',
+  'likes',
+  'followers',
+  'following',
+  'comments',
+  'recommended',
+]);
+
+const FACEBOOK_NON_VIDEO_WATCH_PATHS = new Set([
+  'shows',
+  'explore',
+  'saved',
+  'latest',
+  'live',
+  'feed',
+  'search',
+  'following',
+  'reels',
+]);
+
+export function hostMatchesDomain(hostname: string, domain: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/\.$/, '');
+  const d = domain.trim().toLowerCase().replace(/\.$/, '');
+  return h === d || h.endsWith(`.${d}`);
+}
+
+export function isSocialFeedHost(urlOrHost: string): boolean {
+  try {
+    const host = urlOrHost.includes('://')
+      ? new URL(urlOrHost).hostname.toLowerCase()
+      : urlOrHost.toLowerCase();
+    return (
+      hostMatchesDomain(host, 'facebook.com') ||
+      hostMatchesDomain(host, 'instagram.com') ||
+      hostMatchesDomain(host, 'tiktok.com') ||
+      hostMatchesDomain(host, 'x.com') ||
+      hostMatchesDomain(host, 'twitter.com') ||
+      hostMatchesDomain(host, 'reddit.com') ||
+      hostMatchesDomain(host, 'youtube.com') ||
+      hostMatchesDomain(host, 'threads.net') ||
+      hostMatchesDomain(host, 'threads.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function extractYouTubeVideoId(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
-    if (host === 'youtu.be') {
+    const host = parsed.hostname.toLowerCase();
+    if (hostMatchesDomain(host, 'youtu.be')) {
       const id = parsed.pathname.split('/').filter(Boolean)[0];
       return id && /^[a-zA-Z0-9_-]{6,}$/.test(id) ? id : null;
     }
-    if (
-      host === 'youtube.com' ||
-      host === 'm.youtube.com' ||
-      host === 'music.youtube.com' ||
-      host === 'youtube-nocookie.com'
-    ) {
+    if (hostMatchesDomain(host, 'youtube.com') || hostMatchesDomain(host, 'youtube-nocookie.com')) {
       if (parsed.pathname === '/watch') {
         return parsed.searchParams.get('v');
       }
@@ -84,13 +133,10 @@ export function isYouTubeHost(urlOrHost: string): boolean {
     const host = urlOrHost.includes('://')
       ? new URL(urlOrHost).hostname.toLowerCase()
       : urlOrHost.toLowerCase();
-    const clean = host.replace(/^www\./, '');
     return (
-      clean === 'youtube.com' ||
-      clean === 'm.youtube.com' ||
-      clean === 'music.youtube.com' ||
-      clean === 'youtu.be' ||
-      clean === 'youtube-nocookie.com'
+      hostMatchesDomain(host, 'youtube.com') ||
+      hostMatchesDomain(host, 'youtu.be') ||
+      hostMatchesDomain(host, 'youtube-nocookie.com')
     );
   } catch {
     return false;
@@ -111,7 +157,7 @@ export function sanitizePageTitleFilename(title: string | undefined, ext = 'mp4'
     .filter((ch) => ch.charCodeAt(0) >= 32)
     .join('');
   let cleaned = withoutControls
-    .replace(/^\(\d+\)\s*/, '')
+    .replace(/^\(\d+\+?\)\s*/, '')
     .replace(/^Stream\s+/i, '')
     .replace(/\s*\|\s*Listen online for free on SoundCloud\s*$/i, '')
     .replace(/\s*-\s*video Dailymotion\s*$/i, '');
@@ -119,7 +165,7 @@ export function sanitizePageTitleFilename(title: string | undefined, ext = 'mp4'
   // Strip trailing site / stock-video boilerplate (up to 2 passes for chained suffixes like "| Free Stock Video - Pixabay")
   for (let i = 0; i < 2; i++) {
     cleaned = cleaned.replace(
-      /\s*[-|•·]\s*(Free Stock Video(?: Footage)?|TED Talk|YouTube|Vimeo|TikTok|Dailymotion|Twitch|Instagram|Facebook|X|Twitter|Magnific|Freepik|Pexels|Pixabay|SoundCloud|Internet Archive|TED)\s*$/i,
+      /\s*[-|•·]\s*(Free Stock Video(?: Footage)?|TED Talk|YouTube|Vimeo|TikTok|Dailymotion|Twitch|Instagram|Facebook|Reddit|X|Twitter|Magnific|Freepik|Pexels|Pixabay|SoundCloud|Internet Archive|TED)\s*$/i,
       '',
     );
   }
@@ -139,9 +185,9 @@ export function sanitizePageTitleFilename(title: string | undefined, ext = 'mp4'
 export function normalizeVideoPageUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const host = parsed.hostname.toLowerCase();
     if (
-      (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') &&
+      (hostMatchesDomain(host, 'youtube.com') || hostMatchesDomain(host, 'youtube-nocookie.com')) &&
       parsed.pathname === '/watch' &&
       parsed.searchParams.get('v')
     ) {
@@ -153,6 +199,24 @@ export function normalizeVideoPageUrl(rawUrl: string): string {
         parsed.searchParams.delete('index');
       }
       parsed.searchParams.delete('pp');
+      return parsed.toString();
+    }
+    if (hostMatchesDomain(host, 'facebook.com')) {
+      for (const param of Array.from(parsed.searchParams.keys())) {
+        if (
+          param.startsWith('__cft__') ||
+          param === '__tn__' ||
+          param === 'ref' ||
+          param === 'notif_id' ||
+          param === 'notif_t' ||
+          param === 'acontext' ||
+          param === 'mibextid' ||
+          param === 'rdid'
+        ) {
+          parsed.searchParams.delete(param);
+        }
+      }
+      parsed.hash = '';
       return parsed.toString();
     }
     return parsed.toString();
@@ -171,14 +235,14 @@ export function detectKnownVideoPage(
 
   try {
     const parsed = new URL(pageUrl);
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const host = parsed.hostname.toLowerCase();
     const p = parsed.pathname;
 
     const isYouTubeVideo =
-      ((host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') &&
+      ((hostMatchesDomain(host, 'youtube.com') || hostMatchesDomain(host, 'youtube-nocookie.com')) &&
         ((p === '/watch' && parsed.searchParams.has('v')) ||
           /^\/(shorts|live|embed)\/[^/]+/i.test(p))) ||
-      (host === 'youtu.be' && p.length > 1);
+      (hostMatchesDomain(host, 'youtu.be') && p.length > 1);
 
     // Cross-origin Dailymotion iframe player -> canonical video page URL
     if (host === 'geo.dailymotion.com' && parsed.searchParams.get('video')) {
@@ -196,29 +260,43 @@ export function detectKnownVideoPage(
       };
     }
 
+    const fbWatchMatch = p.match(/^\/watch\/([^/]+)/i);
+    const isFbWatchId = Boolean(
+      fbWatchMatch?.[1] && !FACEBOOK_NON_VIDEO_WATCH_PATHS.has(fbWatchMatch[1].toLowerCase()),
+    );
     const isFacebookVideo =
-      ((host === 'facebook.com' || host === 'm.facebook.com') &&
-        (((p === '/watch' || p === '/watch/') && parsed.searchParams.has('v')) ||
-          /^\/(watch\/[^/]+|reel\/[^/]+|share\/v\/[^/]+|share\/r\/[^/]+)/i.test(p) ||
-          /\/videos\/\d+/i.test(p))) ||
-      (host === 'fb.watch' && p.length > 1);
+      (hostMatchesDomain(host, 'facebook.com') &&
+        (((p === '/watch' || p === '/watch/' || p === '/watch/live' || p === '/watch/live/') &&
+          parsed.searchParams.has('v')) ||
+          (p === '/video.php' && parsed.searchParams.has('v')) ||
+          isFbWatchId ||
+          /^\/(reel|reels|share\/v|share\/r)\/[^/]+/i.test(p) ||
+          /\/videos\/(?:[^/]+\/)?\d+/i.test(p))) ||
+      (hostMatchesDomain(host, 'fb.watch') && p.length > 1);
 
     const isOtherVideoPage =
-      (host === 'vimeo.com' && /\/\d+/.test(p)) ||
       (host === 'player.vimeo.com' && /^\/video\/\d+/i.test(p)) ||
-      (host === 'tiktok.com' && /\/video\/\d+/i.test(p)) ||
-      (host === 'instagram.com' && /^\/(reel|reels|p|tv)\/[^/]+/i.test(p)) ||
+      (hostMatchesDomain(host, 'vimeo.com') &&
+        host !== 'player.vimeo.com' &&
+        /^\/(?:channels\/[^/]+\/|groups\/[^/]+\/videos\/|album\/\d+\/video\/|video\/)?\d+/i.test(p)) ||
+      (hostMatchesDomain(host, 'tiktok.com') &&
+        (/\/video\/\d+/i.test(p) ||
+          /^\/t\/[^/]+/i.test(p) ||
+          ((host === 'vm.tiktok.com' || host === 'vt.tiktok.com') && p.length > 1))) ||
+      (hostMatchesDomain(host, 'instagram.com') &&
+        (/^\/(reel|reels|p|tv)\/[^/]+/i.test(p) || /^\/[^/]+\/(reel|reels|p|tv)\/[^/]+/i.test(p))) ||
       isFacebookVideo ||
-      ((host === 'x.com' || host === 'twitter.com') && /\/status\/\d+/i.test(p)) ||
-      (host === 'twitch.tv' && (/^\/videos\/\d+/i.test(p) || /\/clip\//i.test(p))) ||
+      ((hostMatchesDomain(host, 'x.com') || hostMatchesDomain(host, 'twitter.com')) && /\/status\/\d+/i.test(p)) ||
       (host === 'clips.twitch.tv' && p.length > 1) ||
-      (host === 'dailymotion.com' && /^\/video\/[^/]+/i.test(p)) ||
-      (host === 'bilibili.com' && /^\/video\/[^/]+/i.test(p)) ||
-      (host === 'reddit.com' && /\/comments\/[^/]+/i.test(p)) ||
-      (host === 'ted.com' && /^\/talks\/[^/]+/i.test(p)) ||
-      (host === 'rumble.com' && /^\/v[a-z0-9]+/i.test(p)) ||
-      (host === 'streamable.com' && /^\/[a-z0-9]{4,}$/i.test(p)) ||
-      (host === 'loom.com' && /^\/share\/[^/]+/i.test(p));
+      (hostMatchesDomain(host, 'twitch.tv') && (/^\/videos\/\d+/i.test(p) || /\/clip\/[^/]+/i.test(p))) ||
+      (hostMatchesDomain(host, 'dailymotion.com') && /^\/video\/[^/]+/i.test(p)) ||
+      (host === 'dai.ly' && p.length > 1) ||
+      (hostMatchesDomain(host, 'bilibili.com') && /^\/video\/[^/]+/i.test(p)) ||
+      (hostMatchesDomain(host, 'reddit.com') && (/\/comments\/[^/]+/i.test(p) || /^\/r\/[^/]+\/s\/[^/]+/i.test(p))) ||
+      (hostMatchesDomain(host, 'ted.com') && /^\/talks\/[^/]+/i.test(p)) ||
+      (hostMatchesDomain(host, 'rumble.com') && /^\/v[a-z0-9]+/i.test(p)) ||
+      (hostMatchesDomain(host, 'streamable.com') && /^\/[a-z0-9]{4,}$/i.test(p)) ||
+      (hostMatchesDomain(host, 'loom.com') && /^\/share\/[^/]+/i.test(p));
 
     if (isYouTubeVideo || isOtherVideoPage) {
       const cleanUrl = normalizeVideoPageUrl(pageUrl);
@@ -234,9 +312,13 @@ export function detectKnownVideoPage(
       };
     }
 
-    if (host === 'soundcloud.com') {
+    if (hostMatchesDomain(host, 'soundcloud.com')) {
       const segs = p.split('/').filter(Boolean);
-      if (segs.length >= 2 && !SOUNDCLOUD_RESERVED_PATHS.has(segs[0]!.toLowerCase())) {
+      if (
+        segs.length >= 2 &&
+        !SOUNDCLOUD_RESERVED_PATHS.has(segs[0]!.toLowerCase()) &&
+        !(segs.length === 2 && SOUNDCLOUD_PROFILE_TABS.has(segs[1]!.toLowerCase()))
+      ) {
         return {
           id: `page-${pageUrl}`,
           url: pageUrl,
@@ -380,8 +462,18 @@ export function classifyMediaUrl(
 
   // If URL came directly from an HTML5 <video> or <audio> tag (e.g. CDN video URL without .mp4 extension)
   if (options?.defaultKind === 'video' || options?.defaultKind === 'audio') {
-    // Reject obvious image/poster/html MIME types
-    if (mime && (mime.startsWith('image/') || mime.startsWith('text/') || mime === 'application/json')) {
+    // Reject obvious image/poster/html/script/style URLs and MIME types
+    if (NON_MEDIA_EXT_RE.test(pathname)) {
+      return { eligible: false };
+    }
+    if (
+      mime &&
+      (mime.startsWith('image/') ||
+        mime.startsWith('text/') ||
+        mime === 'application/json' ||
+        mime === 'application/xhtml+xml' ||
+        mime === 'application/x-shockwave-flash')
+    ) {
       return { eligible: false };
     }
     return { eligible: true, kind: options.defaultKind };

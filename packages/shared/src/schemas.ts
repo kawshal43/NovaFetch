@@ -61,11 +61,12 @@ export const EnqueueDownloadRequestSchema = z.object({
     value: z.string().min(32).max(128),
   }).optional(),
   headers: z.object({
-    referer: z.string().max(4096).optional(),
-    userAgent: z.string().max(512).optional(),
+    referer: z.string().max(4096).refine((v) => !/[\r\n\0]/.test(v), 'Header contains illegal control characters').optional(),
+    userAgent: z.string().max(512).refine((v) => !/[\r\n\0]/.test(v), 'Header contains illegal control characters').optional(),
   }).optional(),
-  idempotencyKey: z.string().max(128).optional(),
+  idempotencyKey: z.string().max(128).transform((v) => (v.trim() === '' ? undefined : v.trim())).optional(),
   deferAnalysis: z.boolean().optional(),
+  showPopup: z.boolean().optional(),
   origin: z.enum(['desktop', 'browser-extension', 'clipboard', 'drag-drop', 'scheduler']).default('desktop'),
 });
 

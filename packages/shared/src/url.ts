@@ -107,22 +107,30 @@ export type SourceKind =
   | 'torrent'
   | 'magnet';
 
-const DIRECT_MEDIA_EXTS = /\.(mp4|webm|mov|mkv|m4v|avi|mp3|m4a|wav|ogg|opus|aac|flac|aiff)(\?.*)?$/i;
-const DIRECT_FILE_EXTS = /\.(zip|rar|7z|tar|gz|bz2|xz|iso|exe|msi|pdf|docx?|xlsx?|pptx?|apk|deb|rpm|dmg|pkg|bin|img|png|jpe?g|gif|webp|svg|txt|csv|json)(\?.*)?$/i;
-const HLS_EXT = /\.m3u8(\?.*)?$/i;
-const DASH_EXT = /\.mpd(\?.*)?$/i;
-const TORRENT_EXT = /\.torrent(\?.*)?$/i;
-const METALINK_EXT = /\.(metalink|meta4)(\?.*)?$/i;
+const DIRECT_MEDIA_EXTS = /\.(mp4|webm|mov|mkv|m4v|avi|mp3|m4a|wav|ogg|opus|aac|flac|aiff)$/i;
+const DIRECT_FILE_EXTS = /\.(zip|rar|7z|tar|gz|bz2|xz|iso|exe|msi|pdf|docx?|xlsx?|pptx?|apk|deb|rpm|dmg|pkg|bin|img|png|jpe?g|gif|webp|svg|txt|csv|json)$/i;
+const HLS_EXT = /\.m3u8$/i;
+const DASH_EXT = /\.mpd$/i;
+const TORRENT_EXT = /\.torrent$/i;
+const METALINK_EXT = /\.(metalink|meta4)$/i;
 
 export function inferSourceKindFromUrl(rawUrl: string): SourceKind {
-  const lower = rawUrl.trim().toLowerCase();
+  const trimmed = rawUrl.trim();
+  const lower = trimmed.toLowerCase();
   if (lower.startsWith('magnet:')) return 'magnet';
   if (lower.startsWith('ftp://')) return 'ftp';
-  if (TORRENT_EXT.test(lower)) return 'torrent';
-  if (METALINK_EXT.test(lower)) return 'metalink';
-  if (HLS_EXT.test(lower)) return 'hls';
-  if (DASH_EXT.test(lower)) return 'dash';
-  if (DIRECT_MEDIA_EXTS.test(lower)) return 'direct_media';
-  if (DIRECT_FILE_EXTS.test(lower)) return 'direct_file';
+  // Test against URL pathname only so query params (?thumb=poster.jpg) and #fragments never misclassify URLs
+  let pathname: string;
+  try {
+    pathname = new URL(trimmed).pathname.toLowerCase();
+  } catch {
+    pathname = lower.split(/[?#]/)[0] ?? lower;
+  }
+  if (TORRENT_EXT.test(pathname)) return 'torrent';
+  if (METALINK_EXT.test(pathname)) return 'metalink';
+  if (HLS_EXT.test(pathname)) return 'hls';
+  if (DASH_EXT.test(pathname)) return 'dash';
+  if (DIRECT_MEDIA_EXTS.test(pathname)) return 'direct_media';
+  if (DIRECT_FILE_EXTS.test(pathname)) return 'direct_file';
   return 'media_website';
 }

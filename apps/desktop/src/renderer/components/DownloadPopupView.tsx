@@ -66,12 +66,14 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
     trackedIdsRef.current = new Set(trackedJobIds);
   }, [trackedJobIds]);
 
-  // Sync theme with NovaFetch settings
+  // Sync theme with NovaFetch settings (cleanup-safe against unmount during async fetch + live refresh on focus)
   useEffect(() => {
+    let unmounted = false;
     let cleanupMq: (() => void) | null = null;
-    void (async () => {
+    const syncTheme = async () => {
       try {
         const settings = await window.novafetch.settings.get();
+        if (unmounted) return;
         const pref = settings?.general?.theme ?? 'system';
         const root = document.documentElement;
         const apply = () => {
@@ -81,14 +83,22 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
           root.classList.toggle('dark', dark);
         };
         apply();
+        cleanupMq?.();
         const mq = window.matchMedia('(prefers-color-scheme: dark)');
         mq.addEventListener('change', apply);
         cleanupMq = () => mq.removeEventListener('change', apply);
       } catch {
-        document.documentElement.classList.add('dark');
+        if (!unmounted) document.documentElement.classList.add('dark');
       }
-    })();
-    return () => cleanupMq?.();
+    };
+    void syncTheme();
+    const onFocus = () => { void syncTheme(); };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      unmounted = true;
+      window.removeEventListener('focus', onFocus);
+      cleanupMq?.();
+    };
   }, []);
 
   // Load popup session payload
@@ -126,13 +136,27 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
       if (!trackedIdsRef.current.has(job.id)) return;
       setJobsById((prev) => ({ ...prev, [job.id]: job }));
     };
+    const onRemoved = (jobId: string) => {
+      if (!trackedIdsRef.current.has(jobId)) return;
+      setTrackedJobIds((prev) => prev.filter((id) => id !== jobId));
+      setJobsById((prev) => {
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
+      if (trackedIdsRef.current.size <= 1) {
+        void window.novafetch.popup.close(popupId);
+      }
+    };
     const u1 = window.novafetch.events.onDownloadUpdated(onUpdate);
     const u2 = window.novafetch.events.onDownloadCompleted(onUpdate);
+    const u3 = window.novafetch.events.onDownloadRemoved(onRemoved);
     return () => {
       u1();
       u2();
+      u3();
     };
-  }, []);
+  }, [popupId]);
 
   // Also sync immediately + poll gently while any tracked job is still active so UI never goes stale
   useEffect(() => {
@@ -180,15 +204,30 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
   );
   const singleJob = activeJobs[0] ?? null;
 
-  // Update popup window title dynamically with live percentage
+  // Update popup window title dynamically with clean human-readable labels
   useEffect(() => {
+    const TITLE_LABELS: Record<string, string> = {
+      completed: 'Completed',
+      paused: 'Paused',
+      interrupted: 'Interrupted',
+      failed: 'Download Failed',
+      unsupported: 'Unsupported Source',
+      cancelled: 'Cancelled',
+      merging: 'Merging',
+      converting: 'Converting',
+      verifying: 'Finalizing',
+      connecting: 'Connecting',
+      queued: 'Queued',
+      retrying: 'Retrying',
+      analyzing: 'Analyzing',
+      pausing: 'Pausing',
+    };
     if (session?.mode === 'single' && singleJob) {
-      if (singleJob.state === 'completed') {
-        document.title = `Completed — ${singleJob.filename} — NovaFetch`;
-      } else if (singleJob.state === 'downloading') {
+      if (singleJob.state === 'downloading') {
         document.title = `${singleJob.progress.toFixed(0)}% — ${singleJob.filename} — NovaFetch`;
       } else {
-        document.title = `${singleJob.state} — ${singleJob.filename} — NovaFetch`;
+        const label = TITLE_LABELS[singleJob.state] ?? singleJob.state;
+        document.title = `${label} — ${singleJob.filename} — NovaFetch`;
       }
     } else if (session?.mode === 'batch' && activeJobs.length > 0) {
       const done = activeJobs.filter((j) => j.state === 'completed').length;
@@ -310,8 +349,14 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
     // PHASE 2: LIVE DOWNLOADING PROGRESS VIEW (IDM-style)
     if (trackedJobIds.length > 0 && singleJob) {
       const active = isActiveDownloadState(singleJob.state) || singleJob.state === 'queued';
+      const canPause =
+        singleJob.state === 'queued' ||
+        singleJob.state === 'connecting' ||
+        singleJob.state === 'downloading' ||
+        singleJob.state === 'retrying';
       const canResume = singleJob.state === 'paused' || singleJob.state === 'interrupted';
       const canRetry = singleJob.state === 'failed' || singleJob.state === 'cancelled' || singleJob.state === 'unsupported';
+      const isErrorState = singleJob.state === 'failed' || singleJob.state === 'unsupported';
       const completed = singleJob.state === 'completed';
       const isIndeterminate =
         !completed &&
@@ -319,6 +364,7 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
         !canResume &&
         (singleJob.state === 'queued' ||
           singleJob.state === 'connecting' ||
+          singleJob.state === 'analyzing' ||
           singleJob.state === 'merging' ||
           singleJob.state === 'verifying' ||
           (singleJob.state === 'converting' && singleJob.progress <= 0) ||
@@ -328,23 +374,33 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
         ? 'Download Complete'
         : singleJob.state === 'queued'
           ? 'Starting download...'
-          : singleJob.state === 'connecting'
-            ? 'Connecting & preparing stream...'
-            : singleJob.state === 'merging'
-              ? 'Merging video & audio into MP4...'
-              : singleJob.state === 'verifying'
-                ? 'Finalizing file...'
-                : singleJob.state === 'converting'
-                  ? 'Converting to H.264 MP4...'
-                  : singleJob.state === 'paused'
-                    ? 'Paused'
-                    : singleJob.state === 'retrying'
-                      ? 'Retrying connection...'
-                      : singleJob.state === 'failed' || singleJob.state === 'unsupported'
-                        ? 'Download failed'
-                        : singleJob.progress <= 0 && singleJob.downloadedBytes <= 0
-                          ? 'Starting transfer...'
-                          : 'Downloading...';
+          : singleJob.state === 'analyzing'
+            ? 'Analyzing media source...'
+            : singleJob.state === 'connecting'
+              ? 'Connecting & preparing stream...'
+              : singleJob.state === 'merging'
+                ? 'Merging video & audio into MP4...'
+                : singleJob.state === 'verifying'
+                  ? 'Finalizing file...'
+                  : singleJob.state === 'converting'
+                    ? 'Converting to H.264 MP4...'
+                    : singleJob.state === 'pausing'
+                      ? 'Pausing...'
+                      : singleJob.state === 'paused'
+                        ? 'Paused'
+                        : singleJob.state === 'interrupted'
+                          ? 'Interrupted — ready to resume'
+                          : singleJob.state === 'cancelled'
+                            ? 'Cancelled'
+                            : singleJob.state === 'retrying'
+                              ? 'Retrying connection...'
+                              : singleJob.state === 'unsupported'
+                                ? 'Unsupported source'
+                                : singleJob.state === 'failed'
+                                  ? 'Download failed'
+                                  : singleJob.progress <= 0 && singleJob.downloadedBytes <= 0
+                                    ? 'Starting transfer...'
+                                    : 'Downloading...';
       const speedLabel = completed
         ? 'Done'
         : singleJob.speedBps > 0
@@ -382,7 +438,19 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
                   {singleJob.filename}
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-2">
-                  <span className="font-medium text-blue-600 dark:text-blue-400">{stageLabel}</span>
+                  <span
+                    className={`font-medium ${
+                      completed
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : isErrorState
+                          ? 'text-red-600 dark:text-red-400'
+                          : canResume
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-blue-600 dark:text-blue-400'
+                    }`}
+                  >
+                    {stageLabel}
+                  </span>
                   {item.qualityLabel && <span>· {item.qualityLabel}</span>}
                   <span>· {singleJob.site}</span>
                 </div>
@@ -523,7 +591,7 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
           {/* Footer Controls */}
           <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2">
-              {active && (
+              {canPause && (
                 <button
                   type="button"
                   onClick={() => void window.novafetch.downloads.pause(singleJob.id)}
@@ -737,30 +805,40 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
   // PHASE 2: LIVE BATCH PROGRESS VIEW
   if (trackedJobIds.length > 0) {
     const completedCount = activeJobs.filter((j) => j.state === 'completed').length;
+    const failedCount = activeJobs.filter((j) => j.state === 'failed' || j.state === 'unsupported' || j.state === 'cancelled').length;
     const totalSpeed = activeJobs.reduce((sum, j) => sum + (j.speedBps || 0), 0);
     const avgProgress =
       activeJobs.length > 0
         ? activeJobs.reduce((sum, j) => sum + (j.state === 'completed' ? 100 : j.progress), 0) / activeJobs.length
         : 0;
-    const allDone = activeJobs.length > 0 && completedCount === activeJobs.length;
+    const allFinished = activeJobs.length > 0 && completedCount + failedCount === activeJobs.length;
+    const allSucceeded = allFinished && failedCount === 0;
 
     return (
       <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 select-none">
         <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-7 h-7 rounded-lg bg-blue-600/12 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
-              {allDone ? (
+              {allSucceeded ? (
                 <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+              ) : allFinished ? (
+                <AlertTriangle className="w-4 h-4 text-amber-500" />
               ) : (
                 <Loader2 className="w-4 h-4 animate-spin" />
               )}
             </div>
             <div className="min-w-0">
               <div className="text-[13px] font-semibold">
-                Batch Download ({completedCount} / {activeJobs.length} completed)
+                Batch Download ({completedCount} / {activeJobs.length} completed{failedCount > 0 ? `, ${failedCount} failed` : ''})
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                {allDone ? 'All files finished!' : totalSpeed > 0 ? `Combined speed: ${formatSpeed(totalSpeed)}` : 'Connecting & downloading...'}
+                {allSucceeded
+                  ? 'All files finished!'
+                  : allFinished
+                    ? `Finished with ${failedCount} error${failedCount === 1 ? '' : 's'}`
+                    : totalSpeed > 0
+                      ? `Combined speed: ${formatSpeed(totalSpeed)}`
+                      : 'Connecting & downloading...'}
               </div>
             </div>
           </div>
@@ -777,12 +855,12 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
         <div className="px-4 pt-3 pb-2 shrink-0 space-y-1.5">
           <div className="flex items-center justify-between text-[12px] font-semibold tabular-nums">
             <span>{avgProgress.toFixed(1)}% overall</span>
-            <span className="text-blue-600 dark:text-blue-400">
-              {allDone ? 'Complete' : totalSpeed > 0 ? formatSpeed(totalSpeed) : 'Connecting...'}
+            <span className={allFinished && failedCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-blue-600 dark:text-blue-400'}>
+              {allSucceeded ? 'Complete' : allFinished ? 'Finished' : totalSpeed > 0 ? formatSpeed(totalSpeed) : 'Connecting...'}
             </span>
           </div>
           <div className="relative w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-            {!allDone && avgProgress <= 0 ? (
+            {!allFinished && avgProgress <= 0 ? (
               <div
                 key="batch-indeterminate"
                 className="nf-indeterminate-bar h-full rounded-full bg-gradient-to-r from-blue-500 via-sky-400 to-blue-600"
@@ -790,7 +868,9 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
             ) : (
               <div
                 key="batch-determinate"
-                className={`h-full rounded-full transition-[width] duration-150 ${allDone ? 'bg-emerald-500' : 'bg-blue-600'}`}
+                className={`h-full rounded-full transition-[width] duration-150 ${
+                  allSucceeded ? 'bg-emerald-500' : allFinished ? 'bg-amber-500' : 'bg-blue-600'
+                }`}
                 style={{ width: `${Math.min(100, Math.max(0, avgProgress))}%` }}
               />
             )}
@@ -858,7 +938,7 @@ export const DownloadPopupView: React.FC<{ popupId: string }> = ({ popupId }) =>
             onClick={() => void window.novafetch.popup.close(popupId)}
             className="px-3.5 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium cursor-pointer"
           >
-            {allDone ? 'Close' : 'Hide'}
+            {allFinished ? 'Close' : 'Hide'}
           </button>
         </div>
       </div>

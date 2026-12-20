@@ -8,7 +8,7 @@
     "sourceUrl": "https://github.com/aria2/aria2/releases/tag/release-1.37.0",
     "license": "GPL-2.0-or-later WITH OpenSSL-exception",
     "upstreamChecksumVerified": false,
-    "verifiedAt": "2026-12-17T21:06:07.206Z"
+    "verifiedAt": "2026-12-18T03:57:18.716Z"
   },
   "yt-dlp": {
     "binary": "yt-dlp.exe",
@@ -19,7 +19,7 @@
     "sourceUrl": "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12",
     "license": "Unlicense",
     "upstreamChecksumVerified": true,
-    "verifiedAt": "2026-12-17T21:06:22.446Z"
+    "verifiedAt": "2026-12-18T03:57:32.928Z"
   },
   "deno": {
     "binary": "deno.exe",
@@ -31,7 +31,7 @@
     "sourceUrl": "https://github.com/denoland/deno/releases/tag/v2.9.9",
     "license": "MIT",
     "upstreamChecksumVerified": false,
-    "verifiedAt": "2026-12-17T21:06:49.055Z"
+    "verifiedAt": "2026-12-18T03:57:38.538Z"
   },
   "ffmpeg": {
     "binary": "ffmpeg.exe",
@@ -45,7 +45,7 @@
     "upstreamSourceUrl": "https://ffmpeg.org/download.html",
     "license": "GPL-3.0-or-later",
     "upstreamChecksumVerified": true,
-    "verifiedAt": "2026-12-17T21:08:35.827Z"
+    "verifiedAt": "2026-12-18T03:57:58.506Z"
   },
   "ffprobe": {
     "binary": "ffprobe.exe",
@@ -59,12 +59,12 @@
     "upstreamSourceUrl": "https://ffmpeg.org/download.html",
     "license": "GPL-3.0-or-later",
     "upstreamChecksumVerified": true,
-    "verifiedAt": "2026-12-17T21:08:35.827Z"
+    "verifiedAt": "2026-12-18T03:57:58.506Z"
   },
   "native-host": {
     "binary": "novafetch-native-host.exe",
     "version": "1.0.0",
     "license": "MIT (Rust static CRT, crates: serde, serde_json)",
-    "sha256": "68a3c9e3a62669d493bab913cbe88234a6c7289d72024d5d13bed83f8908064b"
+    "sha256": "da17bff618ebbe17819aa31b2703e7ad730cd6693ea07962a11b99f17f21b9b4"
   }
 }
