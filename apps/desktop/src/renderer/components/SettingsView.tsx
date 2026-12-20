@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Globe,
@@ -13,6 +13,7 @@ import {
   Trash2,
   Upload,
   Wrench,
+  XCircle,
 } from 'lucide-react';
 import {
   AUDIO_FORMATS,
@@ -42,13 +43,47 @@ export const SettingsView: React.FC = () => {
   const [tab, setTab] = useState<SettingsTab>('general');
   const [newExclusion, setNewExclusion] = useState('');
   const [extraExtId, setExtraExtId] = useState('');
+  const [draft, setDraft] = useState<AppSettings | null>(settings);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  if (!settings) return null;
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
 
-  const update = async (mutator: (draft: AppSettings) => AppSettings) => {
-    const next = mutator(structuredClone(settings));
-    await saveSettings(next);
-    pushToast('success', 'Settings saved');
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+  }, []);
+
+  if (!draft) return null;
+
+  const commitSettings = async (next: AppSettings) => {
+    try {
+      await saveSettings(next);
+      pushToast('success', 'Settings saved');
+    } catch (err) {
+      pushToast('error', 'Failed to save settings', err instanceof Error ? err.message : String(err));
+      setDraft(settings);
+    }
+  };
+
+  // Immediate save for checkboxes/selects/folder browse; debounced save for typed text/number inputs so fast typing never drops characters
+  const update = (mutator: (d: AppSettings) => AppSettings, debounceMs = 0) => {
+    const next = mutator(structuredClone(draft));
+    setDraft(next);
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (debounceMs > 0) {
+      saveTimerRef.current = setTimeout(() => {
+        saveTimerRef.current = null;
+        void commitSettings(next);
+      }, debounceMs);
+    } else {
+      void commitSettings(next);
+    }
   };
 
   const tabs: Array<{ id: SettingsTab; label: string; icon: React.FC<{ className?: string }> }> = [
@@ -97,15 +132,15 @@ export const SettingsView: React.FC = () => {
               <div className="flex gap-2">
                 <input
                   type="text"
-                  value={settings.general.defaultDownloadDir}
-                  onChange={(e) => void update((d) => { d.general.defaultDownloadDir = e.target.value; return d; })}
+                  value={draft.general.defaultDownloadDir}
+                  onChange={(e) => update((d) => { d.general.defaultDownloadDir = e.target.value; return d; }, 450)}
                   className="flex-1 px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 />
                 <button
                   type="button"
                   onClick={async () => {
-                    const picked = await window.novafetch.app.selectDirectory(settings.general.defaultDownloadDir);
-                    if (picked) await update((d) => { d.general.defaultDownloadDir = picked; return d; });
+                    const picked = await window.novafetch.app.selectDirectory(draft.general.defaultDownloadDir);
+                    if (picked) update((d) => { d.general.defaultDownloadDir = picked; return d; });
                   }}
                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 cursor-pointer"
                 >
@@ -120,8 +155,8 @@ export const SettingsView: React.FC = () => {
                 <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Appearance Theme</label>
                 <select
                   data-testid="select-theme"
-                  value={settings.general.theme}
-                  onChange={(e) => void update((d) => { d.general.theme = e.target.value as 'system' | 'light' | 'dark'; return d; })}
+                  value={draft.general.theme}
+                  onChange={(e) => update((d) => { d.general.theme = e.target.value as 'system' | 'light' | 'dark'; return d; })}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 >
                   <option value="system">Sync with Windows</option>
@@ -132,8 +167,8 @@ export const SettingsView: React.FC = () => {
               <div>
                 <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Language</label>
                 <select
-                  value={settings.general.language}
-                  onChange={(e) => void update((d) => { d.general.language = e.target.value; return d; })}
+                  value={draft.general.language}
+                  onChange={(e) => update((d) => { d.general.language = e.target.value; return d; })}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 >
                   <option value="en">English (Primary)</option>
@@ -153,8 +188,8 @@ export const SettingsView: React.FC = () => {
                 <label key={item.key} className="flex items-center gap-2.5 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={settings.general[item.key]}
-                    onChange={(e) => void update((d) => { d.general[item.key] = e.target.checked; return d; })}
+                    checked={draft.general[item.key]}
+                    onChange={(e) => update((d) => { d.general[item.key] = e.target.checked; return d; })}
                   />
                   <span className="text-slate-700 dark:text-slate-300">{item.label}</span>
                 </label>
@@ -173,16 +208,16 @@ export const SettingsView: React.FC = () => {
                   type="number"
                   min={1}
                   max={16}
-                  value={settings.downloads.maxConcurrentDownloads}
-                  onChange={(e) => void update((d) => { d.downloads.maxConcurrentDownloads = Math.max(1, Math.min(16, Number(e.target.value) || 1)); return d; })}
+                  value={draft.downloads.maxConcurrentDownloads}
+                  onChange={(e) => update((d) => { d.downloads.maxConcurrentDownloads = Math.max(1, Math.min(16, Math.round(Number(e.target.value) || 1))); return d; }, 400)}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 />
               </div>
               <div>
                 <label className="block font-medium mb-1">Default Connections per File</label>
                 <select
-                  value={settings.downloads.defaultConnections}
-                  onChange={(e) => void update((d) => { d.downloads.defaultConnections = Number(e.target.value) as 1 | 4 | 8 | 16 | 32; return d; })}
+                  value={draft.downloads.defaultConnections}
+                  onChange={(e) => update((d) => { d.downloads.defaultConnections = Number(e.target.value) as 1 | 4 | 8 | 16 | 32; return d; })}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 >
                   {CONNECTION_PRESETS.map((c) => <option key={c} value={c}>{c} connections</option>)}
@@ -193,8 +228,8 @@ export const SettingsView: React.FC = () => {
                 <input
                   type="number"
                   min={0}
-                  value={Math.round(settings.downloads.globalSpeedLimitBps / 1024)}
-                  onChange={(e) => void update((d) => { d.downloads.globalSpeedLimitBps = Math.max(0, Number(e.target.value) || 0) * 1024; return d; })}
+                  value={Math.round(draft.downloads.globalSpeedLimitBps / 1024)}
+                  onChange={(e) => update((d) => { d.downloads.globalSpeedLimitBps = Math.max(0, Math.round(Number(e.target.value) || 0)) * 1024; return d; }, 450)}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 />
               </div>
@@ -204,16 +239,16 @@ export const SettingsView: React.FC = () => {
                   type="number"
                   min={0}
                   max={20}
-                  value={settings.downloads.maxRetries}
-                  onChange={(e) => void update((d) => { d.downloads.maxRetries = Math.max(0, Math.min(20, Number(e.target.value) || 0)); return d; })}
+                  value={draft.downloads.maxRetries}
+                  onChange={(e) => update((d) => { d.downloads.maxRetries = Math.max(0, Math.min(20, Math.round(Number(e.target.value) || 0))); return d; }, 400)}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 />
               </div>
               <div>
                 <label className="block font-medium mb-1">Duplicate Handling</label>
                 <select
-                  value={settings.downloads.duplicatePolicy}
-                  onChange={(e) => void update((d) => { d.downloads.duplicatePolicy = e.target.value as 'rename' | 'ask' | 'skip'; return d; })}
+                  value={draft.downloads.duplicatePolicy}
+                  onChange={(e) => update((d) => { d.downloads.duplicatePolicy = e.target.value as 'rename' | 'ask' | 'skip'; return d; })}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 >
                   <option value="rename">Auto-rename colliding filenames</option>
@@ -225,8 +260,8 @@ export const SettingsView: React.FC = () => {
                 <label className="block font-medium mb-1">Filename Template</label>
                 <input
                   type="text"
-                  value={settings.downloads.filenameTemplate}
-                  onChange={(e) => void update((d) => { d.downloads.filenameTemplate = e.target.value; return d; })}
+                  value={draft.downloads.filenameTemplate}
+                  onChange={(e) => update((d) => { d.downloads.filenameTemplate = e.target.value; return d; }, 500)}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono"
                 />
               </div>
@@ -236,16 +271,16 @@ export const SettingsView: React.FC = () => {
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={settings.downloads.categorizeByFolder}
-                  onChange={(e) => void update((d) => { d.downloads.categorizeByFolder = e.target.checked; return d; })}
+                  checked={draft.downloads.categorizeByFolder}
+                  onChange={(e) => update((d) => { d.downloads.categorizeByFolder = e.target.checked; return d; })}
                 />
                 <span>Organize downloads automatically into category subfolders (Videos, Audio, Archives, etc.)</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={settings.downloads.autoResumeOnStartup}
-                  onChange={(e) => void update((d) => { d.downloads.autoResumeOnStartup = e.target.checked; return d; })}
+                  checked={draft.downloads.autoResumeOnStartup}
+                  onChange={(e) => update((d) => { d.downloads.autoResumeOnStartup = e.target.checked; return d; })}
                 />
                 <span>Automatically resume interrupted Range-capable downloads on startup</span>
               </label>
@@ -256,8 +291,8 @@ export const SettingsView: React.FC = () => {
               <div>
                 <label className="block font-medium mb-1">Network Proxy Mode</label>
                 <select
-                  value={settings.downloads.proxyMode}
-                  onChange={(e) => void update((d) => { d.downloads.proxyMode = e.target.value as 'system' | 'none' | 'manual'; return d; })}
+                  value={draft.downloads.proxyMode}
+                  onChange={(e) => update((d) => { d.downloads.proxyMode = e.target.value as 'system' | 'none' | 'manual'; return d; })}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 >
                   <option value="system">System Proxy</option>
@@ -269,10 +304,10 @@ export const SettingsView: React.FC = () => {
                 <label className="block font-medium mb-1">Manual Proxy URL</label>
                 <input
                   type="text"
-                  disabled={settings.downloads.proxyMode !== 'manual'}
-                  value={settings.downloads.proxyUrl}
+                  disabled={draft.downloads.proxyMode !== 'manual'}
+                  value={draft.downloads.proxyUrl}
                   placeholder="http://127.0.0.1:8080"
-                  onChange={(e) => void update((d) => { d.downloads.proxyUrl = e.target.value; return d; })}
+                  onChange={(e) => update((d) => { d.downloads.proxyUrl = e.target.value; return d; }, 500)}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 disabled:opacity-50"
                 />
               </div>
@@ -283,8 +318,8 @@ export const SettingsView: React.FC = () => {
                   step={0.1}
                   min={0}
                   max={10}
-                  value={settings.downloads.torrentSeedRatioLimit}
-                  onChange={(e) => void update((d) => { d.downloads.torrentSeedRatioLimit = Number(e.target.value) || 0; return d; })}
+                  value={draft.downloads.torrentSeedRatioLimit}
+                  onChange={(e) => update((d) => { d.downloads.torrentSeedRatioLimit = Math.max(0, Math.min(10, Number(e.target.value) || 0)); return d; }, 450)}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 />
               </div>
@@ -292,8 +327,8 @@ export const SettingsView: React.FC = () => {
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={settings.downloads.torrentEnableDht}
-                    onChange={(e) => void update((d) => { d.downloads.torrentEnableDht = e.target.checked; return d; })}
+                    checked={draft.downloads.torrentEnableDht}
+                    onChange={(e) => update((d) => { d.downloads.torrentEnableDht = e.target.checked; return d; })}
                   />
                   <span>Enable BitTorrent DHT (UPnP port forwarding is never opened automatically)</span>
                 </label>
@@ -305,12 +340,52 @@ export const SettingsView: React.FC = () => {
         {tab === 'media' && (
           <div className="space-y-4">
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">Media &amp; Hardware Encoding</h2>
+
+            {/* Recommended Universal / NLE Video Download Output Standard */}
+            <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={draft.media.standardizeVideoToH264Mp4}
+                  onChange={(e) => update((d) => { d.media.standardizeVideoToH264Mp4 = e.target.checked; return d; })}
+                />
+                <div>
+                  <div className="font-semibold text-slate-900 dark:text-white">
+                    Standardize downloaded videos to universal H.264 MP4 (Recommended)
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Prefers native H.264 + AAC streams with zero re-encoding; automatically converts VP9, AV1, HEVC,
+                    10-bit HDR, or Opus downloads using GPU acceleration (or CPU fallback) to match the specs below.
+                  </div>
+                </div>
+              </label>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 text-[11px]">
+                {[
+                  ['Video codec', 'H.264 (AVC / avc1)'],
+                  ['Audio codec', 'AAC'],
+                  ['File extension', '.mp4'],
+                  ['Pixel format', 'YUV 4:2:0'],
+                  ['Bit depth', '8-bit'],
+                  ['Frame rate', 'Same as original'],
+                ].map(([label, val]) => (
+                  <div
+                    key={label}
+                    className="px-2.5 py-1.5 rounded bg-white dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800"
+                  >
+                    <div className="text-[10px] text-slate-400">{label}</div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-100">{val}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
             <div className="grid grid-cols-2 gap-4">
               <div>
                 <label className="block font-medium mb-1">Default Video Format</label>
                 <select
-                  value={settings.media.defaultVideoFormat}
-                  onChange={(e) => void update((d) => { d.media.defaultVideoFormat = e.target.value as AppSettings['media']['defaultVideoFormat']; return d; })}
+                  value={draft.media.defaultVideoFormat}
+                  onChange={(e) => update((d) => { d.media.defaultVideoFormat = e.target.value as AppSettings['media']['defaultVideoFormat']; return d; })}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 >
                   {VIDEO_CONTAINERS.map((c) => <option key={c} value={c}>{c.toUpperCase()}</option>)}
@@ -319,8 +394,8 @@ export const SettingsView: React.FC = () => {
               <div>
                 <label className="block font-medium mb-1">Default Audio Format</label>
                 <select
-                  value={settings.media.defaultAudioFormat}
-                  onChange={(e) => void update((d) => { d.media.defaultAudioFormat = e.target.value as AppSettings['media']['defaultAudioFormat']; return d; })}
+                  value={draft.media.defaultAudioFormat}
+                  onChange={(e) => update((d) => { d.media.defaultAudioFormat = e.target.value as AppSettings['media']['defaultAudioFormat']; return d; })}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 >
                   {AUDIO_FORMATS.map((a) => <option key={a} value={a}>{a.toUpperCase()}</option>)}
@@ -329,8 +404,8 @@ export const SettingsView: React.FC = () => {
               <div>
                 <label className="block font-medium mb-1">Default Conversion Preset</label>
                 <select
-                  value={settings.media.defaultPresetId}
-                  onChange={(e) => void update((d) => { d.media.defaultPresetId = e.target.value; return d; })}
+                  value={draft.media.defaultPresetId}
+                  onChange={(e) => update((d) => { d.media.defaultPresetId = e.target.value; return d; })}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 >
                   {presets.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
@@ -339,8 +414,8 @@ export const SettingsView: React.FC = () => {
               <div>
                 <label className="block font-medium mb-1">Hardware Acceleration Mode</label>
                 <select
-                  value={settings.media.hardwareAccel}
-                  onChange={(e) => void update((d) => { d.media.hardwareAccel = e.target.value as 'auto' | 'hardware' | 'software'; return d; })}
+                  value={draft.media.hardwareAccel}
+                  onChange={(e) => update((d) => { d.media.hardwareAccel = e.target.value as 'auto' | 'hardware' | 'software'; return d; })}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 >
                   <option value="auto">Automatic (use verified GPU encoder)</option>
@@ -354,8 +429,8 @@ export const SettingsView: React.FC = () => {
                   type="number"
                   min={1}
                   max={4}
-                  value={settings.media.maxConcurrentConversions}
-                  onChange={(e) => void update((d) => { d.media.maxConcurrentConversions = Math.max(1, Math.min(4, Number(e.target.value) || 1)); return d; })}
+                  value={draft.media.maxConcurrentConversions}
+                  onChange={(e) => update((d) => { d.media.maxConcurrentConversions = Math.max(1, Math.min(4, Math.round(Number(e.target.value) || 1))); return d; }, 400)}
                   className="w-full px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
                 />
               </div>
@@ -365,24 +440,24 @@ export const SettingsView: React.FC = () => {
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={settings.media.allowCpuFallback}
-                  onChange={(e) => void update((d) => { d.media.allowCpuFallback = e.target.checked; return d; })}
+                  checked={draft.media.allowCpuFallback}
+                  onChange={(e) => update((d) => { d.media.allowCpuFallback = e.target.checked; return d; })}
                 />
                 <span>Fall back to CPU software encoding automatically if GPU encoding fails</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={settings.media.keepOriginalMedia}
-                  onChange={(e) => void update((d) => { d.media.keepOriginalMedia = e.target.checked; return d; })}
+                  checked={draft.media.keepOriginalMedia}
+                  onChange={(e) => update((d) => { d.media.keepOriginalMedia = e.target.checked; return d; })}
                 />
                 <span>Keep original file after post-download conversion</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={settings.media.preserveChapters}
-                  onChange={(e) => void update((d) => { d.media.preserveChapters = e.target.checked; return d; })}
+                  checked={draft.media.preserveChapters}
+                  onChange={(e) => update((d) => { d.media.preserveChapters = e.target.checked; return d; })}
                 />
                 <span>Preserve media chapters and metadata when supported</span>
               </label>
@@ -402,10 +477,15 @@ export const SettingsView: React.FC = () => {
                   <button
                     type="button"
                     onClick={async () => {
-                      const extra = extraExtId.trim() ? [extraExtId.trim()] : [];
-                      await window.novafetch.engines.registerNativeHost(extra);
-                      await refreshNativeHostStatus();
-                      pushToast('success', 'Native Messaging host registered for current user');
+                      try {
+                        const extra = extraExtId.trim() ? [extraExtId.trim()] : [];
+                        await window.novafetch.engines.registerNativeHost(extra);
+                        await refreshNativeHostStatus();
+                        setExtraExtId('');
+                        pushToast('success', 'Native Messaging host registered for current user');
+                      } catch (err) {
+                        pushToast('error', 'Native host registration failed', err instanceof Error ? err.message : String(err));
+                      }
                     }}
                     className="px-2.5 py-1 rounded bg-blue-600 text-white font-medium cursor-pointer"
                   >
@@ -414,9 +494,13 @@ export const SettingsView: React.FC = () => {
                   <button
                     type="button"
                     onClick={async () => {
-                      await window.novafetch.engines.unregisterNativeHost();
-                      await refreshNativeHostStatus();
-                      pushToast('info', 'Native Messaging host unregistered');
+                      try {
+                        await window.novafetch.engines.unregisterNativeHost();
+                        await refreshNativeHostStatus();
+                        pushToast('info', 'Native Messaging host unregistered');
+                      } catch (err) {
+                        pushToast('error', 'Failed to unregister host', err instanceof Error ? err.message : String(err));
+                      }
                     }}
                     className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"
                   >
@@ -446,24 +530,32 @@ export const SettingsView: React.FC = () => {
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={settings.browser.mediaDetectionEnabled}
-                  onChange={(e) => void update((d) => { d.browser.mediaDetectionEnabled = e.target.checked; return d; })}
+                  checked={draft.browser.mediaDetectionEnabled}
+                  onChange={(e) => update((d) => { d.browser.mediaDetectionEnabled = e.target.checked; return d; })}
                 />
                 <span>Enable automatic media resource detection on user-permitted sites</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={settings.browser.floatingButtonEnabled}
-                  onChange={(e) => void update((d) => { d.browser.floatingButtonEnabled = e.target.checked; return d; })}
+                  checked={draft.browser.floatingButtonEnabled}
+                  onChange={(e) => update((d) => { d.browser.floatingButtonEnabled = e.target.checked; return d; })}
                 />
                 <span>Show floating download button near HTML5 video/audio players</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={settings.browser.downloadInterceptionEnabled}
-                  onChange={(e) => void update((d) => { d.browser.downloadInterceptionEnabled = e.target.checked; return d; })}
+                  checked={draft.browser.prefetchQualities}
+                  onChange={(e) => update((d) => { d.browser.prefetchQualities = e.target.checked; return d; })}
+                />
+                <span>Smart Prefetch: quietly pre-analyze playing or hovered video qualities (max 1 at a time, rate-limit safe)</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draft.browser.downloadInterceptionEnabled}
+                  onChange={(e) => update((d) => { d.browser.downloadInterceptionEnabled = e.target.checked; return d; })}
                 />
                 <span>Optional: automatically intercept Chrome downloads (off by default — NovaFetch acts as an external downloader via the floating button, popup, or right-click menu)</span>
               </label>
@@ -484,10 +576,14 @@ export const SettingsView: React.FC = () => {
                   type="button"
                   onClick={async () => {
                     if (!newExclusion.trim()) return;
-                    await window.novafetch.settings.saveExclusion({ pattern: newExclusion.trim() });
-                    setNewExclusion('');
-                    await refreshExclusions();
-                    pushToast('success', 'Site exclusion added');
+                    try {
+                      await window.novafetch.settings.saveExclusion({ pattern: newExclusion.trim() });
+                      setNewExclusion('');
+                      await refreshExclusions();
+                      pushToast('success', 'Site exclusion added');
+                    } catch (err) {
+                      pushToast('error', 'Failed to add site exclusion', err instanceof Error ? err.message : String(err));
+                    }
                   }}
                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-blue-600 text-white cursor-pointer"
                 >
@@ -525,24 +621,24 @@ export const SettingsView: React.FC = () => {
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={settings.privacy.clipboardMonitoringEnabled}
-                  onChange={(e) => void update((d) => { d.privacy.clipboardMonitoringEnabled = e.target.checked; return d; })}
+                  checked={draft.privacy.clipboardMonitoringEnabled}
+                  onChange={(e) => update((d) => { d.privacy.clipboardMonitoringEnabled = e.target.checked; return d; })}
                 />
                 <span>Opt-in clipboard URL monitoring (disabled by default for privacy)</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={settings.privacy.warnBeforeOpeningExecutables}
-                  onChange={(e) => void update((d) => { d.privacy.warnBeforeOpeningExecutables = e.target.checked; return d; })}
+                  checked={draft.privacy.warnBeforeOpeningExecutables}
+                  onChange={(e) => update((d) => { d.privacy.warnBeforeOpeningExecutables = e.target.checked; return d; })}
                 />
                 <span>Show security warning before opening downloaded executables or scripts</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={settings.privacy.redactLogsOnExport}
-                  onChange={(e) => void update((d) => { d.privacy.redactLogsOnExport = e.target.checked; return d; })}
+                  checked={draft.privacy.redactLogsOnExport}
+                  onChange={(e) => update((d) => { d.privacy.redactLogsOnExport = e.target.checked; return d; })}
                 />
                 <span>Automatically redact tokens, credentials, and sensitive URL params when exporting logs</span>
               </label>
@@ -610,7 +706,7 @@ export const SettingsView: React.FC = () => {
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-slate-900 dark:text-slate-100 uppercase">{e.name}</span>
                     <span className={`inline-flex items-center gap-1 text-[11px] font-medium ${e.healthy ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
-                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {e.healthy ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
                       {e.healthy ? 'Healthy' : 'Unavailable'}
                     </span>
                   </div>

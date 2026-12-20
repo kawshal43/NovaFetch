@@ -1,6 +1,7 @@
 import { ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isYouTubeUrl } from '@novafetch/shared';
 import type { ResolvedEnginePaths } from './engine-paths.js';
 import type { ProcessTracker } from './process-tracker.js';
 
@@ -20,6 +21,7 @@ export interface YtDlpDownloadParams {
   outputBaseName: string; // sanitized stem without extension
   formatId?: string | null;
   audioFormatId?: string | null;
+  formatHasAudio?: boolean;
   audioOnly?: boolean;
   subtitleLanguages?: string[];
   speedLimitBps?: number;
@@ -45,19 +47,30 @@ function parseNumeric(val: string | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+function escapeYtDlpTemplate(raw: string): string {
+  return raw.replace(/%/g, '%%');
+}
+
 export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtDlpDownloadResult> {
   fs.mkdirSync(params.tempDir, { recursive: true });
-  const outTemplate = path.join(params.tempDir, `${params.outputBaseName}.%(ext)s`);
+  const outTemplate = path.join(
+    escapeYtDlpTemplate(params.tempDir),
+    `${escapeYtDlpTemplate(params.outputBaseName)}.%(ext)s`,
+  );
 
-  // Default every video download to MP4 (prefer native MP4+M4A streams, fall back to best + MP4 merge/remux)
+  // Prefer native H.264 (avc1) + AAC (mp4a) in MP4 first so 1080p/720p videos need zero re-encoding;
+  // higher tiers (2K/4K VP9/AV1) still download and auto-standardize to H.264/AAC 8-bit YUV 4:2:0 MP4 when enabled.
   let formatSelector =
-    'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[ext=mp4]/bestvideo+bestaudio/best';
+    'bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/best[vcodec^=avc1][ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best';
   if (params.audioOnly) {
     formatSelector = params.audioFormatId || 'bestaudio/best';
   } else if (params.formatId && params.audioFormatId) {
     formatSelector = `${params.formatId}+${params.audioFormatId}/${params.formatId}`;
+  } else if (params.formatId && params.formatHasAudio) {
+    // Muxed progressive stream already contains audio; never force a duplicate audio track
+    formatSelector = params.formatId;
   } else if (params.formatId) {
-    formatSelector = `${params.formatId}+bestaudio[ext=m4a]/${params.formatId}+bestaudio/${params.formatId}`;
+    formatSelector = `${params.formatId}+bestaudio[acodec^=mp4a]/${params.formatId}+bestaudio[ext=m4a]/${params.formatId}+bestaudio/${params.formatId}`;
   }
 
   const args: string[] = [
@@ -70,17 +83,20 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
     '--continue',
     '--part',
     '--ffmpeg-location', path.dirname(params.enginePaths.ffmpeg),
-    '--js-runtimes', `deno:${params.enginePaths.deno}`,
     '-f', formatSelector,
     '--progress-template',
     'download:NFPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s',
-    '--print', 'after_move:NFFINAL|%(filepath)s',
+    // Use JSON-encoded %(filepath)j so Windows cp1252 stdout never corrupts Sinhala/Unicode filenames
+    '--print', 'after_move:NFFINAL|%(filepath)j',
     '-o', outTemplate,
   ];
 
+  if (isYouTubeUrl(params.url)) {
+    args.push('--js-runtimes', `deno:${params.enginePaths.deno}`);
+  }
   if (!params.audioOnly) {
-    // Remux compatible video containers to MP4 without touching audio-only files (m4a/mp3) or incompatible legacy containers (ogv)
-    args.push('--merge-output-format', 'mp4', '--remux-video', 'mkv>mp4/mov>mp4/flv>mp4/ts>mp4/m4v>mp4/webm>mp4');
+    // Only remux MP4-compatible containers; leave WebM (VP9/Opus) for FFmpeg H.264/AAC standardization so we never stuff Opus/VP9 into MP4 blindly
+    args.push('--merge-output-format', 'mp4', '--remux-video', 'mkv>mp4/mov>mp4/flv>mp4/ts>mp4/m4v>mp4');
   }
   if (params.speedLimitBps && params.speedLimitBps > 0) {
     args.push('--limit-rate', String(params.speedLimitBps));
@@ -95,7 +111,10 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
     args.push('--user-agent', params.headers.userAgent);
   }
   if (params.subtitleLanguages && params.subtitleLanguages.length > 0) {
-    args.push('--write-subs', '--sub-langs', params.subtitleLanguages.join(','));
+    args.push('--write-subs', '--write-auto-subs', '--sub-langs', params.subtitleLanguages.join(','));
+  }
+  if (params.embedThumbnails) {
+    args.push('--embed-thumbnail');
   }
   if (params.preserveChapters) {
     args.push('--embed-chapters', '--embed-metadata');
@@ -119,11 +138,13 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
 
     let stdoutBuf = '';
     let stderrBuf = '';
+    let stderrLineBuf = '';
     let finalFilePath: string | null = null;
     let aborted = false;
     let completedStreamsBytes = 0;
     let currentStreamMaxBytes = 0;
     let lastKnownSpeedBps = 0;
+    let maxReportedPct = 0;
     let streamCount = 0;
     const expectsTwoStreams =
       !params.audioOnly &&
@@ -131,11 +152,23 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
 
     const onAbort = () => {
       aborted = true;
+      if (process.platform === 'win32') {
+        // On Windows, kill the whole process tree (yt-dlp + child ffmpeg/deno) immediately so no orphan processes linger
+        if (proc.pid) {
+          params.processTracker?.killProcessTree(proc.pid);
+        }
+        if (proc.exitCode === null) {
+          try {
+            proc.kill('SIGKILL');
+          } catch {}
+        }
+        return;
+      }
       try {
         proc.kill('SIGINT');
       } catch {}
       setTimeout(() => {
-        if (proc.pid && !proc.killed) {
+        if (proc.pid && proc.exitCode === null) {
           params.processTracker?.killProcessTree(proc.pid);
         }
       }, 1500);
@@ -171,11 +204,13 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
           streamPct = Math.min(100, Math.max(0, (fragIdx / fragCount) * 100));
         }
 
-        // Smoothly map multi-stream video+audio downloads (stream 1 = 0..85%, stream 2 = 85..99%)
+        // Smoothly map multi-stream video+audio downloads (stream 1 = 0..85%, stream 2 = 85..99%) without jumping backwards
         let overallPct = Math.min(99.5, streamPct);
         if (expectsTwoStreams) {
           overallPct = streamCount === 0 ? Math.min(85, streamPct * 0.85) : Math.min(99.5, 85 + streamPct * 0.145);
         }
+        overallPct = Math.max(maxReportedPct, overallPct);
+        maxReportedPct = overallPct;
 
         const totalDownloaded = completedStreamsBytes + downloaded;
         const reportedTotal = total ? completedStreamsBytes + total : null;
@@ -195,7 +230,13 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
           progress: Math.round(overallPct * 10) / 10,
         });
       } else if (trimmed.startsWith('NFFINAL|')) {
-        finalFilePath = trimmed.slice('NFFINAL|'.length).trim();
+        const rawPath = trimmed.slice('NFFINAL|'.length).trim();
+        try {
+          const parsed = JSON.parse(rawPath);
+          finalFilePath = typeof parsed === 'string' ? parsed : rawPath;
+        } catch {
+          finalFilePath = rawPath;
+        }
       } else if (
         trimmed.includes('[Merger]') ||
         trimmed.includes('Merging formats') ||
@@ -203,6 +244,7 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
         trimmed.includes('[FixupM3u8]') ||
         trimmed.includes('[FixupM4a]')
       ) {
+        maxReportedPct = Math.max(maxReportedPct, 99);
         params.onProgress?.({
           status: 'merging',
           downloadedBytes: Math.round(completedStreamsBytes || currentStreamMaxBytes),
@@ -224,7 +266,10 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
     proc.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
       stderrBuf = (stderrBuf + text).slice(-16000);
-      for (const l of text.split(/\r?\n/)) {
+      stderrLineBuf += text;
+      const lines = stderrLineBuf.split(/\r?\n/);
+      stderrLineBuf = lines.pop() ?? '';
+      for (const l of lines) {
         if (
           l.includes('NFPROG|') ||
           l.includes('[Merger]') ||
@@ -244,6 +289,7 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
     proc.on('close', (code) => {
       params.signal?.removeEventListener('abort', onAbort);
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
+      if (stderrLineBuf.trim()) handleLine(stderrLineBuf);
 
       if (aborted) {
         reject(new Error('Download paused or cancelled'));
@@ -251,11 +297,11 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
       }
 
       if (code !== 0) {
-        // If only container remuxing failed (e.g. codec cannot be stream-copied into MP4) and the original downloaded media file exists, recover gracefully
-        if (/VideoRemuxer|Postprocessing:\s*Conversion failed/i.test(stderrBuf)) {
+        // Recover ONLY when VideoRemuxer failed on a SINGLE already-merged file (never pick a silent .fXXX video-only file when separate audio exists)
+        if (/VideoRemuxer/i.test(stderrBuf)) {
           const candidates = fs
             .readdirSync(params.tempDir)
-            .filter((f) => !f.endsWith('.part') && !f.endsWith('.ytdl') && !f.endsWith('.vtt') && !f.endsWith('.srt'))
+            .filter((f) => !f.endsWith('.part') && !f.endsWith('.ytdl') && !f.endsWith('.vtt') && !f.endsWith('.srt') && !/\.(jpg|jpeg|png|webp)$/i.test(f))
             .map((f) => path.join(params.tempDir, f))
             .filter((p) => {
               try {
@@ -270,7 +316,8 @@ export async function runYtDlpDownload(params: YtDlpDownloadParams): Promise<YtD
               }
             })
             .sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
-          if (candidates[0]) {
+          const hasUnmergedSplitStreams = candidates.length > 1 && candidates.some((c) => /\.f\d+\.[^.]+$/i.test(c));
+          if (candidates[0] && !hasUnmergedSplitStreams) {
             const subtitleFiles = fs
               .readdirSync(params.tempDir)
               .filter((f) => /\.(vtt|srt|ass|lrc)$/i.test(f))

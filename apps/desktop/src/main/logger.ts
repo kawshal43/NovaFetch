@@ -62,7 +62,22 @@ export class RotatingLogger {
   }
 
   public exportSanitizedLogs(destPath: string, redact = true): string {
-    const raw = fs.existsSync(this.logFilePath) ? fs.readFileSync(this.logFilePath, 'utf8') : '';
+    // Concatenate rotated log archives chronologically (.log.3 -> .log.2 -> .log.1 -> .log)
+    const parts: string[] = [];
+    for (let i = this.maxFiles; i >= 1; i--) {
+      const rotated = `${this.logFilePath}.${i}`;
+      if (fs.existsSync(rotated)) {
+        try {
+          parts.push(fs.readFileSync(rotated, 'utf8'));
+        } catch {}
+      }
+    }
+    if (fs.existsSync(this.logFilePath)) {
+      try {
+        parts.push(fs.readFileSync(this.logFilePath, 'utf8'));
+      } catch {}
+    }
+    const raw = parts.join('');
     const out = redact
       ? raw
           .replace(/https?:\/\/[^\s"'<>]+/g, (u) => redactUrlForLogs(u))

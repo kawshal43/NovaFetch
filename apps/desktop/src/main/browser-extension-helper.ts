@@ -25,6 +25,10 @@ export interface ExtensionSetupInfo {
   installedBrowsers: InstalledChromiumBrowser[];
 }
 
+function expandWinEnvVars(raw: string): string {
+  return raw.replace(/%([^%]+)%/g, (m, name: string) => process.env[name] ?? m);
+}
+
 function queryAppPathExe(exeName: string): string | null {
   if (process.platform !== 'win32') return null;
   const hives = ['HKCU', 'HKLM'];
@@ -37,7 +41,8 @@ function queryAppPathExe(exeName: string): string | null {
       );
       const match = out.match(/REG_(?:EXPAND_)?SZ\s+(.+)$/m);
       const raw = match?.[1]?.trim().replace(/^"|"$/g, '');
-      if (raw && fs.existsSync(raw)) return raw;
+      const expanded = raw ? expandWinEnvVars(raw) : '';
+      if (expanded && fs.existsSync(expanded)) return expanded;
     } catch {
       // Key absent
     }
@@ -218,14 +223,49 @@ export function getExtensionSetupInfo(resourceRoot: string, extensionId: string)
   };
 }
 
+function resolveMacAppBinary(appBundlePath: string): string | null {
+  try {
+    const macOsDir = path.join(appBundlePath, 'Contents', 'MacOS');
+    if (!fs.existsSync(macOsDir)) return null;
+    const plistPath = path.join(appBundlePath, 'Contents', 'Info.plist');
+    if (fs.existsSync(plistPath)) {
+      const plist = fs.readFileSync(plistPath, 'utf8');
+      const m = plist.match(/<key>CFBundleExecutable<\/key>\s*<string>([^<]+)<\/string>/i);
+      if (m?.[1]) {
+        const candidate = path.join(macOsDir, m[1].trim());
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+    const entries = fs.readdirSync(macOsDir);
+    if (entries[0]) return path.join(macOsDir, entries[0]);
+  } catch {}
+  return null;
+}
+
 function launchBrowserUrls(exePath: string, urls: string[]): boolean {
   try {
     if (process.platform === 'darwin' && exePath.endsWith('.app')) {
+      const hasInternalScheme = urls.some((u) => /^(chrome|edge|brave|vivaldi|opera):\/\//i.test(u));
+      if (hasInternalScheme) {
+        // macOS `open -a` rejects internal chrome:// / edge:// URLs — invoke the app bundle executable directly!
+        const binPath = resolveMacAppBinary(exePath);
+        if (binPath) {
+          const child = spawn(binPath, urls, {
+            detached: true,
+            stdio: 'ignore',
+            shell: false,
+          });
+          child.on('error', () => {});
+          child.unref();
+          return true;
+        }
+      }
       const child = spawn('open', ['-a', exePath, ...urls], {
         detached: true,
         stdio: 'ignore',
         shell: false,
       });
+      child.on('error', () => {});
       child.unref();
       return true;
     }
@@ -235,6 +275,7 @@ function launchBrowserUrls(exePath: string, urls: string[]): boolean {
       shell: false,
       windowsHide: false,
     });
+    child.on('error', () => {});
     child.unref();
     return true;
   } catch {
@@ -249,12 +290,12 @@ export async function openBrowserExtensionsPage(
 ): Promise<{ ok: boolean; browserName?: string; openedStore?: boolean; message?: string }> {
   const { extensionDir, setupGuidePath } = resolveExtensionPaths(resourceRoot);
 
-  // If Chrome Web Store URL is configured and user clicked Chrome, open the official store listing directly
+  // If Chrome Web Store URL is configured and user clicked Chrome (or auto-picked default Chromium), open the official store listing
   if (APP_BRANDING.chromeWebStoreUrl && (!browserId || browserId === 'chrome')) {
     const browsers = detectInstalledChromiumBrowsers();
-    const chrome = browsers.find((b) => b.id === 'chrome');
-    if (chrome && launchBrowserUrls(chrome.exePath, [APP_BRANDING.chromeWebStoreUrl])) {
-      return { ok: true, browserName: chrome.name, openedStore: true };
+    const targetBrowser = browsers.find((b) => b.id === 'chrome') ?? browsers[0];
+    if (targetBrowser && launchBrowserUrls(targetBrowser.exePath, [APP_BRANDING.chromeWebStoreUrl])) {
+      return { ok: true, browserName: targetBrowser.name, openedStore: true };
     }
     await shell.openExternal(APP_BRANDING.chromeWebStoreUrl);
     return { ok: true, openedStore: true };

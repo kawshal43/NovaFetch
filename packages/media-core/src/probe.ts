@@ -64,7 +64,7 @@ export async function probeMediaFile(ffprobePath: string, filePath: string): Pro
   const { stdout } = await execFileAsync(
     ffprobePath,
     ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
-    { timeout: 30000, maxBuffer: 10 * 1024 * 1024 },
+    { timeout: 30000, maxBuffer: 10 * 1024 * 1024, windowsHide: true },
   );
 
   const raw = JSON.parse(stdout) as {
@@ -72,20 +72,29 @@ export async function probeMediaFile(ffprobePath: string, filePath: string): Pro
     streams?: Array<Record<string, unknown>>;
   };
 
+  const attachedPicIndices = new Set<number>();
   const streams: ProbeStreamInfo[] = (raw.streams ?? []).map((s, i) => {
+    const idx = typeof s.index === 'number' ? s.index : i;
+    const disposition = (s.disposition ?? {}) as Record<string, unknown>;
+    if (Number(disposition.attached_pic) === 1) {
+      attachedPicIndices.add(idx);
+    }
     const codecType = String(s.codec_type ?? 'other');
     const normalizedType: ProbeStreamInfo['codecType'] =
       codecType === 'video' || codecType === 'audio' || codecType === 'subtitle' || codecType === 'data'
         ? codecType
         : 'other';
     const tags = (s.tags ?? {}) as Record<string, unknown>;
+    const fps =
+      parseFrameRate(typeof s.avg_frame_rate === 'string' ? s.avg_frame_rate : undefined) ??
+      parseFrameRate(typeof s.r_frame_rate === 'string' ? s.r_frame_rate : undefined);
     return {
-      index: typeof s.index === 'number' ? s.index : i,
+      index: idx,
       codecType: normalizedType,
       codecName: String(s.codec_name ?? 'unknown'),
       width: typeof s.width === 'number' ? s.width : undefined,
       height: typeof s.height === 'number' ? s.height : undefined,
-      fps: parseFrameRate(String(s.avg_frame_rate ?? s.r_frame_rate ?? '')),
+      fps,
       bitRate: s.bit_rate ? Number(s.bit_rate) : undefined,
       sampleRate: s.sample_rate ? Number(s.sample_rate) : undefined,
       channels: typeof s.channels === 'number' ? s.channels : undefined,
@@ -95,8 +104,11 @@ export async function probeMediaFile(ffprobePath: string, filePath: string): Pro
     };
   });
 
-  const videoStream = streams.find((s) => s.codecType === 'video' && s.codecName !== 'mjpeg' && s.codecName !== 'png')
-    ?? streams.find((s) => s.codecType === 'video');
+  // Never misidentify embedded album cover art (disposition.attached_pic === 1) as a video stream
+  const realVideoStreams = streams.filter((s) => s.codecType === 'video' && !attachedPicIndices.has(s.index));
+  const videoStream =
+    realVideoStreams.find((s) => s.codecName !== 'mjpeg' && s.codecName !== 'png' && s.codecName !== 'bmp') ??
+    realVideoStreams[0];
   const audioStream = streams.find((s) => s.codecType === 'audio');
 
   return {
@@ -113,7 +125,7 @@ export async function probeMediaFile(ffprobePath: string, filePath: string): Pro
 
 async function getToolVersion(binPath: string): Promise<string> {
   try {
-    const { stdout } = await execFileAsync(binPath, ['-version'], { timeout: 10000 });
+    const { stdout } = await execFileAsync(binPath, ['-version'], { timeout: 10000, windowsHide: true });
     return stdout.split(/\r?\n/)[0]?.trim() ?? 'unknown';
   } catch {
     return 'unavailable';
@@ -126,7 +138,7 @@ async function detectSystemGpus(): Promise<string[]> {
       const { stdout } = await execFileAsync(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', '(Get-CimInstance Win32_VideoController).Name'],
-        { timeout: 8000 },
+        { timeout: 8000, windowsHide: true },
       );
       return stdout
         .split(/\r?\n/)
@@ -155,6 +167,7 @@ async function detectSystemGpus(): Promise<string[]> {
 async function testEncoderActuallyWorks(ffmpegPath: string, ffmpegName: string): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
   const start = Date.now();
   try {
+    const testPixFmt = ffmpegName.endsWith('_qsv') ? 'nv12' : 'yuv420p';
     await execFileAsync(
       ffmpegPath,
       [
@@ -163,12 +176,12 @@ async function testEncoderActuallyWorks(ffmpegPath: string, ffmpegName: string):
         '-f', 'lavfi',
         '-i', 'color=c=black:s=256x144:d=0.08:r=25',
         '-frames:v', '2',
-        '-pix_fmt', 'yuv420p',
+        '-pix_fmt', testPixFmt,
         '-c:v', ffmpegName,
         '-f', 'null',
         '-',
       ],
-      { timeout: 8000 },
+      { timeout: 8000, windowsHide: true },
     );
     return { ok: true, latencyMs: Date.now() - start };
   } catch (err) {
@@ -197,7 +210,7 @@ export async function probeHardwareCapabilities(
     getToolVersion(ffmpegPath),
     getToolVersion(ffprobePath),
     detectSystemGpus(),
-    execFileAsync(ffmpegPath, ['-hide_banner', '-encoders'], { timeout: 10000 })
+    execFileAsync(ffmpegPath, ['-hide_banner', '-encoders'], { timeout: 10000, windowsHide: true })
       .then((r) => r.stdout)
       .catch(() => ''),
   ]);

@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { BrowserWindow } from 'electron';
+import { fileURLToPath } from 'node:url';
+import { BrowserWindow, nativeImage, screen } from 'electron';
 import { APP_BRANDING, classifyFileCategory, sanitizeFilename } from '@novafetch/shared';
 import type { DownloadController } from '@novafetch/download-core';
 
@@ -33,6 +34,9 @@ export interface DownloadPopupManagerOptions {
   devServerUrl: string | null;
   prodHtmlPath: string;
   iconPath?: string;
+  appId?: string;
+  appIconPath?: string;
+  relaunchCommand?: string;
   controller: DownloadController;
   onShowMainApp: () => void;
 }
@@ -84,7 +88,41 @@ export class DownloadPopupManager {
     this.opts.onShowMainApp();
   }
 
+  private focusExistingWindow(popupId: string): boolean {
+    const win = this.windows.get(popupId);
+    if (!win || win.isDestroyed()) return false;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    return true;
+  }
+
+  private findExistingSinglePopup(item: DownloadPopupItem): string | null {
+    const targetSig = `${item.url}|${item.formatId ?? ''}|${item.audioFormatId ?? ''}|${Boolean(item.audioOnly)}`;
+    for (const [popupId, session] of this.sessions.entries()) {
+      if (session.mode !== 'single') continue;
+      const win = this.windows.get(popupId);
+      if (!win || win.isDestroyed()) continue;
+      const existing = session.items[0];
+      if (!existing) continue;
+      if (item.idempotencyKey && existing.idempotencyKey && item.idempotencyKey === existing.idempotencyKey) {
+        return popupId;
+      }
+      const existingSig = `${existing.url}|${existing.formatId ?? ''}|${existing.audioFormatId ?? ''}|${Boolean(existing.audioOnly)}`;
+      if (existingSig === targetSig) {
+        return popupId;
+      }
+    }
+    return null;
+  }
+
   public openSinglePopup(item: DownloadPopupItem): { popupId: string } {
+    // Deduplicate concurrent clicks / native-host retries so duplicate popup windows never spawn for the same download
+    const existingId = this.findExistingSinglePopup(item);
+    if (existingId && this.focusExistingWindow(existingId)) {
+      return { popupId: existingId };
+    }
+
     const id = `pop-${crypto.randomUUID().slice(0, 10)}`;
     const session: DownloadPopupSession = {
       id,
@@ -111,6 +149,11 @@ export class DownloadPopupManager {
   }
 
   public openJobProgressPopup(jobId: string, filename: string, saveDir: string, url: string): { popupId: string } {
+    for (const [popupId, session] of this.sessions.entries()) {
+      if (session.initialJobId === jobId && this.focusExistingWindow(popupId)) {
+        return { popupId };
+      }
+    }
     const id = `pop-job-${crypto.randomUUID().slice(0, 10)}`;
     const session: DownloadPopupSession = {
       id,
@@ -124,9 +167,32 @@ export class DownloadPopupManager {
     return { popupId: id };
   }
 
+  private isAllowedNavigationTarget(targetUrl: string): boolean {
+    try {
+      const parsed = new URL(targetUrl);
+      if (this.opts.devServerUrl) {
+        return parsed.origin === new URL(this.opts.devServerUrl).origin;
+      }
+      if (parsed.protocol === 'file:') {
+        const targetFile = path.resolve(fileURLToPath(parsed));
+        const expectedFile = path.resolve(this.opts.prodHtmlPath);
+        return process.platform === 'win32'
+          ? targetFile.toLowerCase() === expectedFile.toLowerCase()
+          : targetFile === expectedFile;
+      }
+    } catch {}
+    return false;
+  }
+
   private spawnWindow(session: DownloadPopupSession, width: number, height: number, title: string): void {
     const offset = (this.staggerIndex % 5) * 28;
     this.staggerIndex++;
+
+    const popupIconImg =
+      this.opts.iconPath && fs.existsSync(this.opts.iconPath)
+        ? nativeImage.createFromPath(this.opts.iconPath)
+        : undefined;
+    const resolvedPopupIcon = popupIconImg && !popupIconImg.isEmpty() ? popupIconImg : undefined;
 
     const win = new BrowserWindow({
       width,
@@ -134,7 +200,7 @@ export class DownloadPopupManager {
       minWidth: 460,
       minHeight: 300,
       title,
-      icon: this.opts.iconPath && fs.existsSync(this.opts.iconPath) ? this.opts.iconPath : undefined,
+      icon: resolvedPopupIcon ?? (this.opts.iconPath && fs.existsSync(this.opts.iconPath) ? this.opts.iconPath : undefined),
       backgroundColor: '#0f172a',
       show: false,
       autoHideMenuBar: true,
@@ -150,14 +216,36 @@ export class DownloadPopupManager {
       },
     });
 
-    // Stagger concurrent single-download popup windows slightly so each is visible
-    const bounds = win.getBounds();
-    win.setPosition(bounds.x + offset, bounds.y + offset);
+    if (process.platform === 'win32') {
+      if (resolvedPopupIcon) {
+        win.setIcon(resolvedPopupIcon);
+      }
+      if (this.opts.appId && this.opts.appIconPath) {
+        win.setAppDetails({
+          appId: this.opts.appId,
+          appIconPath: this.opts.appIconPath,
+          appIconIndex: 0,
+          relaunchCommand: this.opts.relaunchCommand,
+          relaunchDisplayName: APP_BRANDING.name,
+        });
+      }
+    }
+
+    // Stagger concurrent popup windows while clamping strictly inside the primary display workArea
+    try {
+      const workArea = screen.getPrimaryDisplay().workArea;
+      const bounds = win.getBounds();
+      const maxX = Math.max(workArea.x, workArea.x + workArea.width - bounds.width);
+      const maxY = Math.max(workArea.y, workArea.y + workArea.height - bounds.height);
+      const nextX = Math.min(maxX, Math.max(workArea.x, bounds.x + offset));
+      const nextY = Math.min(maxY, Math.max(workArea.y, bounds.y + offset));
+      win.setPosition(Math.round(nextX), Math.round(nextY));
+    } catch {}
 
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-attach-webview', (event) => event.preventDefault());
     win.webContents.on('will-navigate', (event, targetUrl) => {
-      if (this.opts.devServerUrl && targetUrl.startsWith(this.opts.devServerUrl)) return;
-      if (targetUrl.startsWith('file://')) return;
+      if (this.isAllowedNavigationTarget(targetUrl)) return;
       event.preventDefault();
     });
 
@@ -179,12 +267,15 @@ export class DownloadPopupManager {
 
     this.windows.set(session.id, win);
 
-    if (this.opts.devServerUrl) {
-      const sep = this.opts.devServerUrl.includes('?') ? '&' : '?';
-      void win.loadURL(`${this.opts.devServerUrl}${sep}popup=${encodeURIComponent(session.id)}`);
-    } else {
-      void win.loadFile(this.opts.prodHtmlPath, { query: { popup: session.id } });
-    }
+    const loadPromise = this.opts.devServerUrl
+      ? win.loadURL(`${this.opts.devServerUrl}${this.opts.devServerUrl.includes('?') ? '&' : '?'}popup=${encodeURIComponent(session.id)}`)
+      : win.loadFile(this.opts.prodHtmlPath, { query: { popup: session.id } });
+
+    void loadPromise.catch(() => {
+      this.windows.delete(session.id);
+      this.sessions.delete(session.id);
+      if (!win.isDestroyed()) win.destroy();
+    });
   }
 
   public closeAll(): void {

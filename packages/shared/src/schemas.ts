@@ -61,11 +61,12 @@ export const EnqueueDownloadRequestSchema = z.object({
     value: z.string().min(32).max(128),
   }).optional(),
   headers: z.object({
-    referer: z.string().max(4096).optional(),
-    userAgent: z.string().max(512).optional(),
+    referer: z.string().max(4096).refine((v) => !/[\r\n\0]/.test(v), 'Header contains illegal control characters').optional(),
+    userAgent: z.string().max(512).refine((v) => !/[\r\n\0]/.test(v), 'Header contains illegal control characters').optional(),
   }).optional(),
-  idempotencyKey: z.string().max(128).optional(),
+  idempotencyKey: z.string().max(128).transform((v) => (v.trim() === '' ? undefined : v.trim())).optional(),
   deferAnalysis: z.boolean().optional(),
+  showPopup: z.boolean().optional(),
   origin: z.enum(['desktop', 'browser-extension', 'clipboard', 'drag-drop', 'scheduler']).default('desktop'),
 });
 
@@ -118,7 +119,8 @@ export const AppSettingsSchema = z.object({
     defaultSourceQuality: z.enum(['best', '2160p', '1440p', '1080p', '720p', '480p', 'audio-only']).default('best'),
     defaultVideoFormat: z.enum(VIDEO_CONTAINERS).default('mp4'),
     defaultAudioFormat: z.enum(AUDIO_FORMATS).default('mp3'),
-    defaultPresetId: z.string().default('original-quality'),
+    defaultPresetId: z.string().default('max-compatibility'),
+    standardizeVideoToH264Mp4: z.boolean().default(true),
     hardwareAccel: z.enum(['auto', 'hardware', 'software']).default('auto'),
     allowCpuFallback: z.boolean().default(true),
     keepOriginalMedia: z.boolean().default(false),
@@ -129,6 +131,7 @@ export const AppSettingsSchema = z.object({
   browser: z.object({
     mediaDetectionEnabled: z.boolean().default(true),
     floatingButtonEnabled: z.boolean().default(true),
+    prefetchQualities: z.boolean().default(true),
     downloadInterceptionEnabled: z.boolean().default(false),
     interceptionMinSizeBytes: z.number().int().min(0).default(0),
     excludedSites: z.array(z.string()).default([]),

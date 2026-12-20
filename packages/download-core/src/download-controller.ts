@@ -18,21 +18,26 @@ import {
   classifyFileCategory,
   inferSourceKindFromUrl,
   isActiveDownloadState,
+  renderFilenameTemplate,
   resolveCollisionFilename,
   sanitizeFilename,
+  sanitizeTitleForFilename,
   validateDownloadUrl,
   extractSiteLabel,
 } from '@novafetch/shared';
 import type { NovaFetchRepository } from '@novafetch/database';
 import {
   BUILTIN_MEDIA_PRESETS,
+  buildStandardH264Mp4Options,
+  inspectStandardH264Mp4Compliance,
   probeHardwareCapabilities,
+  probeMediaFile,
   runMediaConversion,
 } from '@novafetch/media-core';
 import { Aria2Manager } from './aria2-manager.js';
 import { type ResolvedEnginePaths, verifyFileHash } from './engine-paths.js';
 import { ProcessTracker } from './process-tracker.js';
-import { resolveDownloadSource } from './source-resolver.js';
+import { canonicalizeFacebookUrl, resolveDownloadSource } from './source-resolver.js';
 import { runYtDlpDownload } from './ytdlp-runner.js';
 
 export interface DownloadControllerOptions {
@@ -60,6 +65,9 @@ export class DownloadController extends EventEmitter {
   private readonly activeConversions = new Map<string, AbortController>();
   private readonly conversionQueue: string[] = [];
   private hwProbeCache: HardwareProbeReport | null = null;
+  private readonly analysisCache = new Map<string, { data: AnalyzedSource; expiresAt: number }>();
+  private readonly inFlightAnalyses = new Map<string, Promise<AnalyzedSource>>();
+  private activePrefetches = 0;
   private pollTimer: NodeJS.Timeout | null = null;
   private initialized = false;
   private shuttingDown = false;
@@ -155,20 +163,89 @@ export class DownloadController extends EventEmitter {
     return this.hwProbeCache;
   }
 
+  private isLoopbackUrl(rawUrl: string): boolean {
+    try {
+      const host = new URL(rawUrl).hostname.toLowerCase();
+      return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    } catch {
+      return false;
+    }
+  }
+
   public async analyzeUrl(
     rawUrl: string,
     headers?: { referer?: string; userAgent?: string },
     forceEngine?: 'auto' | 'aria2' | 'yt-dlp',
     allowPlaylist = true,
+    opts?: { bypassCache?: boolean; isPrefetch?: boolean },
   ): Promise<AnalyzedSource> {
     const settings = this.getSettings();
-    return resolveDownloadSource(rawUrl, {
+    const proxyUrl =
+      settings.downloads.proxyMode === 'manual' && settings.downloads.proxyUrl
+        ? settings.downloads.proxyUrl
+        : undefined;
+    const engineMode = forceEngine ?? 'auto';
+    const canonicalKeyUrl = canonicalizeFacebookUrl(rawUrl.trim());
+    const cacheKey = `${canonicalKeyUrl}|${engineMode}|${allowPlaylist ? '1' : '0'}|${proxyUrl ?? ''}`;
+    const cacheable = !this.isLoopbackUrl(canonicalKeyUrl);
+
+    if (cacheable && !opts?.bypassCache) {
+      const cached = this.analysisCache.get(cacheKey);
+      if (cached) {
+        if (cached.expiresAt > Date.now()) {
+          // Refresh LRU position
+          this.analysisCache.delete(cacheKey);
+          this.analysisCache.set(cacheKey, cached);
+          return cached.data;
+        }
+        this.analysisCache.delete(cacheKey);
+      }
+
+      const existingInFlight = this.inFlightAnalyses.get(cacheKey);
+      if (existingInFlight) {
+        return existingInFlight;
+      }
+    }
+
+    // Never allow background prefetches to saturate CPU/network or queue up behind each other
+    if (opts?.isPrefetch) {
+      if (!settings.browser.prefetchQualities || this.activePrefetches >= 1) {
+        throw new Error('PREFETCH_SKIPPED');
+      }
+      this.activePrefetches += 1;
+    }
+
+    const work = resolveDownloadSource(rawUrl, {
       enginePaths: this.opts.enginePaths,
       headers,
-      proxyUrl: settings.downloads.proxyMode === 'manual' && settings.downloads.proxyUrl ? settings.downloads.proxyUrl : undefined,
-      forceEngine: forceEngine ?? 'auto',
+      proxyUrl,
+      forceEngine: engineMode,
       allowPlaylist,
-    });
+    })
+      .then((result) => {
+        if (cacheable && !result.unsupportedReason) {
+          if (this.analysisCache.size >= 120) {
+            const oldestKey = this.analysisCache.keys().next().value;
+            if (oldestKey) this.analysisCache.delete(oldestKey);
+          }
+          // 8-minute TTL so reopening menus or popups is instant while expiring signed URLs stay fresh
+          this.analysisCache.set(cacheKey, { data: result, expiresAt: Date.now() + 8 * 60 * 1000 });
+        }
+        return result;
+      })
+      .finally(() => {
+        if (this.inFlightAnalyses.get(cacheKey) === work) {
+          this.inFlightAnalyses.delete(cacheKey);
+        }
+        if (opts?.isPrefetch) {
+          this.activePrefetches = Math.max(0, this.activePrefetches - 1);
+        }
+      });
+
+    if (cacheable) {
+      this.inFlightAnalyses.set(cacheKey, work);
+    }
+    return work;
   }
 
   public checkDiskSpaceBytes(dirPath: string): number | null {
@@ -203,6 +280,41 @@ export class DownloadController extends EventEmitter {
       if (sub) return path.join(base, sub);
     }
     return base;
+  }
+
+  private isPathInsideDir(filePath: string, dirPath: string): boolean {
+    const normFile = process.platform === 'win32' ? path.resolve(filePath).toLowerCase() : path.resolve(filePath);
+    const normDir = process.platform === 'win32' ? path.resolve(dirPath).toLowerCase() : path.resolve(dirPath);
+    const rel = path.relative(normDir, normFile);
+    return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+  }
+
+  private safeRemoveJobTempDir(tempDir: string | null | undefined, jobId: string): void {
+    if (!tempDir) return;
+    if (path.basename(tempDir) !== jobId && !tempDir.includes('.novafetch-tmp')) return;
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {}
+  }
+
+  private applyFilenameTemplateIfConfigured(
+    rawTitle: string,
+    fallbackFilename: string,
+    site: string,
+    uploader?: string,
+  ): string {
+    const template = this.getSettings().downloads.filenameTemplate?.trim();
+    if (!template || template === '{title}.{ext}') {
+      return sanitizeTitleForFilename(fallbackFilename);
+    }
+    const ext = path.extname(fallbackFilename).replace(/^\./, '') || 'mp4';
+    const stemTitle = rawTitle || path.basename(fallbackFilename, path.extname(fallbackFilename));
+    return renderFilenameTemplate(template, {
+      title: stemTitle,
+      ext,
+      site,
+      uploader,
+    });
   }
 
   private resolveTempDirForJob(saveDir: string, jobId: string): string {
@@ -348,7 +460,14 @@ export class DownloadController extends EventEmitter {
 
     const jobId = `dl-${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
-    const rawName = req.filename || analyzed.filename || 'download.bin';
+    const rawName = req.filename
+      ? sanitizeFilename(req.filename)
+      : this.applyFilenameTemplateIfConfigured(
+          req.title || analyzed.title || '',
+          analyzed.filename || 'download.bin',
+          analyzed.site || extractSiteLabel(req.url),
+          analyzed.uploader,
+        );
     const safeBaseName = sanitizeFilename(rawName);
     const category = req.category ?? classifyFileCategory(safeBaseName, analyzed.mimeType, urlCheck.normalized);
     const saveDir = this.resolveTargetDirectory(req.saveDir, category);
@@ -423,7 +542,11 @@ export class DownloadController extends EventEmitter {
         audioOnly:
           req.audioOnly ||
           (analyzed.engine === 'yt-dlp' &&
-            Boolean(analyzed.formats && analyzed.formats.length > 0 && !analyzed.formats.some((f) => f.hasVideo))),
+            Boolean(
+              analyzed.formats &&
+                analyzed.formats.length > 0 &&
+                analyzed.formats.every((f) => !f.hasVideo && f.hasAudio),
+            )),
         subtitleLanguages: req.subtitleLanguages,
       }),
       origin: req.origin,
@@ -554,7 +677,28 @@ export class DownloadController extends EventEmitter {
     if (!job.etag && !job.lastModified) return true;
 
     try {
-      const res = await fetch(job.normalizedUrl, { method: 'HEAD', redirect: 'follow' });
+      const savedHeaders = job.headersJson
+        ? (JSON.parse(job.headersJson) as { referer?: string; userAgent?: string })
+        : undefined;
+      const reqHeaders: Record<string, string> = {};
+      if (savedHeaders?.referer) reqHeaders['Referer'] = savedHeaders.referer;
+      if (savedHeaders?.userAgent) reqHeaders['User-Agent'] = savedHeaders.userAgent;
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      let res: Response;
+      try {
+        res = await fetch(job.normalizedUrl, {
+          method: 'HEAD',
+          headers: reqHeaders,
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      // Never wipe a multi-GB partial download because of a transient 403/405/503 error response!
+      if (!res.ok) return true;
       const newEtag = res.headers.get('etag');
       const newMod = res.headers.get('last-modified');
       if (job.etag && newEtag && job.etag !== newEtag) return false;
@@ -641,7 +785,11 @@ export class DownloadController extends EventEmitter {
         const detectedAudioOnly =
           Boolean(parsedMeta.audioOnly) ||
           (resolvedEngine === 'yt-dlp' &&
-            Boolean(analyzed.formats && analyzed.formats.length > 0 && !analyzed.formats.some((f) => f.hasVideo)));
+            Boolean(
+              analyzed.formats &&
+                analyzed.formats.length > 0 &&
+                analyzed.formats.every((f) => !f.hasVideo && f.hasAudio),
+            ));
 
         const nextMeta = {
           ...parsedMeta,
@@ -692,8 +840,9 @@ export class DownloadController extends EventEmitter {
 
       // Validate remote ETag / Last-Modified before resuming existing partial file
       const unchanged = await this.validateRemoteUnchangedBeforeResume(current);
+      if (exec.intent !== 'running') return;
       if (!unchanged) {
-        fs.rmSync(tempDir, { recursive: true, force: true });
+        this.safeRemoveJobTempDir(tempDir, current.id);
         fs.mkdirSync(tempDir, { recursive: true });
         this.opts.repo.appendHistory(
           current.id,
@@ -721,11 +870,11 @@ export class DownloadController extends EventEmitter {
     const headers = job.headersJson ? (JSON.parse(job.headersJson) as { referer?: string; userAgent?: string }) : undefined;
     const meta = job.metadataJson ? (JSON.parse(job.metadataJson) as { localTorrentPath?: string }) : undefined;
 
-    let gid: string;
+    let currentGid: string;
     if (meta?.localTorrentPath && fs.existsSync(meta.localTorrentPath)) {
-      gid = await this.aria2.addTorrentFile(meta.localTorrentPath, tempDir, job.speedLimitBps);
+      currentGid = await this.aria2.addTorrentFile(meta.localTorrentPath, tempDir, job.speedLimitBps);
     } else {
-      gid = await this.aria2.addUri({
+      currentGid = await this.aria2.addUri({
         url: job.normalizedUrl,
         dir: tempDir,
         outFilename: job.filename,
@@ -736,28 +885,51 @@ export class DownloadController extends EventEmitter {
       });
     }
 
-    exec.gid = gid;
+    exec.gid = currentGid;
+    // Check if user paused or cancelled while addUri/addTorrentFile was in-flight
+    if (exec.intent !== 'running') {
+      await this.aria2.remove(currentGid);
+      return;
+    }
+
     const active = this.opts.repo.transitionDownloadState(job.id, 'downloading', {
-      engineGid: gid,
+      engineGid: currentGid,
       tempDir,
     });
     this.emit('job:updated', active);
 
-    // Wait until aria2 finishes, pauses, errors, or is cancelled
+    // Wait until aria2 finishes, follows magnet metadata, pauses, errors, or is cancelled
     await new Promise<void>((resolve, reject) => {
       const check = async () => {
         if (exec.intent === 'pausing') {
-          await this.aria2.pause(gid);
+          // Pause and remove GID from aria2 RPC (aria2 retains .aria2 control file on disk for clean resume without duplicate GID)
+          await this.aria2.pause(currentGid);
+          await this.aria2.remove(currentGid);
           resolve();
           return;
         }
         if (exec.intent === 'cancelling') {
-          await this.aria2.remove(gid);
+          await this.aria2.remove(currentGid);
           resolve();
           return;
         }
         try {
-          const st = await this.aria2.tellStatus(gid);
+          const st = await this.aria2.tellStatus(currentGid);
+
+          // Magnet links complete metadata first and emit followedBy[0] for the real BitTorrent download GID
+          if (st.status === 'complete' && st.followedBy && st.followedBy.length > 0) {
+            const nextGid = st.followedBy[0]!;
+            await this.aria2.remove(currentGid);
+            currentGid = nextGid;
+            exec.gid = nextGid;
+            const refreshed = this.opts.repo.transitionDownloadState(job.id, 'downloading', {
+              engineGid: nextGid,
+            });
+            this.emit('job:updated', refreshed);
+            setTimeout(() => { void check(); }, 350);
+            return;
+          }
+
           const total = st.totalLength > 0 ? st.totalLength : (job.totalBytes ?? null);
           const progress = total && total > 0 ? Math.min(99.9, Math.round((st.completedLength / total) * 1000) / 10) : 0;
           const eta = total && st.downloadSpeed > 0 ? Math.ceil((total - st.completedLength) / st.downloadSpeed) : null;
@@ -774,15 +946,21 @@ export class DownloadController extends EventEmitter {
           if (refreshed) this.emit('job:updated', refreshed);
 
           if (st.status === 'complete') {
-            const produced = st.files.find((f) => f.path && fs.existsSync(f.path))?.path
-              ?? path.join(tempDir, job.filename);
-            await this.aria2.remove(gid);
-            await this.finalizeDownloadedFile(job.id, produced, tempDir);
+            const existingFiles = st.files
+              .map((f) => f.path)
+              .filter((p): p is string => Boolean(p && fs.existsSync(p) && fs.statSync(p).isFile()));
+            await this.aria2.remove(currentGid);
+            if (existingFiles.length > 1) {
+              await this.finalizeMultiFileTorrent(job.id, existingFiles, tempDir);
+            } else {
+              const produced = existingFiles[0] ?? path.join(tempDir, job.filename);
+              await this.finalizeDownloadedFile(job.id, produced, tempDir);
+            }
             resolve();
             return;
           }
           if (st.status === 'error') {
-            await this.aria2.remove(gid);
+            await this.aria2.remove(currentGid);
             reject(new Error(st.errorMessage || `aria2 error code ${st.errorCode ?? 'unknown'}`));
             return;
           }
@@ -791,6 +969,7 @@ export class DownloadController extends EventEmitter {
             return;
           }
           if (st.status === 'paused' && (exec.intent as ActiveExecution['intent']) === 'pausing') {
+            await this.aria2.remove(currentGid);
             resolve();
             return;
           }
@@ -804,10 +983,67 @@ export class DownloadController extends EventEmitter {
     });
   }
 
+  private async finalizeMultiFileTorrent(jobId: string, files: string[], tempDir: string): Promise<void> {
+    const job = this.opts.repo.getDownload(jobId);
+    if (!job) return;
+    const verifying = this.opts.repo.transitionDownloadState(jobId, 'verifying', { speedBps: 0, etaSec: 0 });
+    this.emit('job:updated', verifying);
+
+    const folderBase = sanitizeFilename(job.title || job.filename || `torrent-${job.id}`);
+    const uniqueFolder = resolveCollisionFilename(folderBase, (c) => fs.existsSync(path.join(job.saveDir, c)));
+    const destRoot = path.join(job.saveDir, uniqueFolder);
+    fs.mkdirSync(destRoot, { recursive: true });
+
+    let totalSize = 0;
+    for (const filePath of files) {
+      const rel = this.isPathInsideDir(filePath, tempDir)
+        ? path.relative(tempDir, filePath)
+        : path.basename(filePath);
+      const destPath = path.join(destRoot, rel);
+      this.moveFileAtomically(filePath, destPath);
+      try {
+        totalSize += fs.statSync(destPath).size;
+      } catch {}
+    }
+
+    this.safeRemoveJobTempDir(tempDir, jobId);
+
+    const completed = this.opts.repo.transitionDownloadState(
+      jobId,
+      'completed',
+      {
+        filename: uniqueFolder,
+        finalPath: destRoot,
+        progress: 100,
+        downloadedBytes: totalSize,
+        totalBytes: totalSize,
+        speedBps: 0,
+        etaSec: 0,
+        errorCode: null,
+        errorMessage: null,
+      },
+      `Saved ${files.length} files to ${destRoot}`,
+    );
+    this.emit('job:updated', completed);
+    this.emit('job:completed', completed);
+  }
+
   private async executeYtDlpJob(job: DownloadJobRecord, tempDir: string, exec: ActiveExecution): Promise<void> {
     const settings = this.getSettings();
     const headers = job.headersJson ? (JSON.parse(job.headersJson) as { referer?: string; userAgent?: string }) : undefined;
     const meta = job.metadataJson ? (JSON.parse(job.metadataJson) as { audioOnly?: boolean; subtitleLanguages?: string[] }) : undefined;
+
+    let formatHasAudio = false;
+    if (job.formatId && !job.audioFormatId) {
+      try {
+        const mediaMeta = this.opts.repo.getMediaMetadata(job.id);
+        if (mediaMeta?.formatsJson) {
+          const fmts = JSON.parse(mediaMeta.formatsJson) as Array<{ formatId?: string; hasAudio?: boolean }>;
+          const matched = fmts.find((f) => f.formatId === job.formatId);
+          formatHasAudio = Boolean(matched?.hasAudio);
+        }
+      } catch {}
+    }
 
     const active = this.opts.repo.transitionDownloadState(job.id, 'downloading', { tempDir });
     this.emit('job:updated', active);
@@ -820,6 +1056,7 @@ export class DownloadController extends EventEmitter {
       outputBaseName: sanitizeFilename(stem),
       formatId: job.formatId,
       audioFormatId: job.audioFormatId,
+      formatHasAudio,
       audioOnly: Boolean(meta?.audioOnly) || job.category === 'audio',
       subtitleLanguages: meta?.subtitleLanguages,
       speedLimitBps: job.speedLimitBps,
@@ -888,17 +1125,38 @@ export class DownloadController extends EventEmitter {
       throw new Error(`Downloaded file missing at ${producedPath}`);
     }
 
-    // Optional post-download FFmpeg conversion
+    // Verify cryptographic hash on the ACTUAL downloaded bytes BEFORE any post-download FFmpeg conversion!
+    if (job.expectedHashJson) {
+      const expectedHashStr = job.expectedHashJson;
+      job = this.opts.repo.transitionDownloadState(jobId, 'verifying', {
+        speedBps: 0,
+        etaSec: 0,
+      });
+      this.emit('job:updated', job);
+      const expected = JSON.parse(expectedHashStr) as { algorithm: 'sha256' | 'md5' | 'sha1'; value: string };
+      const check = await verifyFileHash(producedPath, expected.algorithm, expected.value);
+      if (!check.ok) {
+        throw new Error(`File integrity verification failed (${expected.algorithm}): expected ${check.expected}, got ${check.actual}`);
+      }
+    }
+
+    // Optional post-download FFmpeg conversion OR automatic universal H.264/AAC/.mp4/YUV420 8-bit standardization
     let finalProducedPath = producedPath;
+    const settings = this.getSettings();
+    const activeExec = this.activeDownloads.get(jobId);
+
     if (job.conversionJson) {
       const convOpts = JSON.parse(job.conversionJson) as ConversionOptions;
       if (convOpts.mode !== 'original') {
-        job = this.opts.repo.transitionDownloadState(jobId, 'converting', {
-          progress: 0,
-          speedBps: 0,
-          etaSec: null,
-        });
-        this.emit('job:updated', job);
+        if (job.state !== 'converting') {
+          // If we already ran hash verification above, transition directly back via allowed states? Note: verifying -> converting isn't needed if we run hash before converting only when no conversion OR allow verifying -> converting? Let's keep state flow clean!
+          job = this.opts.repo.transitionDownloadState(jobId, 'converting', {
+            progress: 0,
+            speedBps: 0,
+            etaSec: null,
+          });
+          this.emit('job:updated', job);
+        }
 
         const hwReport = await this.getHardwareProbe();
         const convDir = convOpts.outputDir || job.saveDir;
@@ -911,6 +1169,8 @@ export class DownloadController extends EventEmitter {
           outputFilename: convOpts.outputFilename || path.basename(job.filename, path.extname(job.filename)),
           options: convOpts,
           hwReport,
+          onSpawned: (proc) => this.processTracker.register(proc, 'ffmpeg'),
+          signal: activeExec?.abortController.signal,
           onProgress: (ev) => {
             this.opts.repo.updateDownloadProgress(jobId, {
               progress: ev.progress,
@@ -933,26 +1193,89 @@ export class DownloadController extends EventEmitter {
 
         finalProducedPath = convRes.outputPath;
       }
-    }
+    } else if (settings.media.standardizeVideoToH264Mp4 && !job.expectedHashJson) {
+      const meta = job.metadataJson
+        ? (JSON.parse(job.metadataJson) as { audioOnly?: boolean })
+        : undefined;
+      const isAudioOnlyJob = Boolean(meta?.audioOnly) || job.category === 'audio';
+      const isVideoCandidate =
+        !isAudioOnlyJob &&
+        (job.engine === 'yt-dlp' ||
+          job.category === 'videos' ||
+          /\.(mp4|webm|mkv|mov|m4v|avi|flv|ogv|ts|mts|m2ts|3gp|wmv)$/i.test(producedPath));
 
-    // Verification stage (existence, non-empty, optional cryptographic hash check)
-    job = this.opts.repo.transitionDownloadState(jobId, 'verifying', {
-      speedBps: 0,
-      etaSec: 0,
-    });
-    this.emit('job:updated', job);
+      if (isVideoCandidate) {
+        let probed: Awaited<ReturnType<typeof probeMediaFile>> | null = null;
+        try {
+          probed = await probeMediaFile(this.opts.enginePaths.ffprobe, producedPath);
+        } catch {
+          // Non-media or unreadable file; leave untouched
+        }
 
-    if (job.expectedHashJson) {
-      const expected = JSON.parse(job.expectedHashJson) as { algorithm: 'sha256' | 'md5' | 'sha1'; value: string };
-      const check = await verifyFileHash(finalProducedPath, expected.algorithm, expected.value);
-      if (!check.ok) {
-        throw new Error(`File integrity verification failed (${expected.algorithm}): expected ${check.expected}, got ${check.actual}`);
+        if (probed) {
+          const compliance = inspectStandardH264Mp4Compliance(probed, producedPath);
+          if (compliance.hasVideo && !compliance.isCompliant) {
+            job = this.opts.repo.transitionDownloadState(
+              jobId,
+              'converting',
+              {
+                progress: 0,
+                speedBps: 0,
+                etaSec: null,
+              },
+              `Standardizing video to H.264 (avc1) / AAC / .mp4 / YUV 4:2:0 8-bit (${compliance.reasons.join(', ')})`,
+            );
+            this.emit('job:updated', job);
+
+            const hwReport = await this.getHardwareProbe();
+            const stdOpts = buildStandardH264Mp4Options({
+              compliance,
+              hardwareAccel: settings.media.hardwareAccel,
+              allowCpuFallback: settings.media.allowCpuFallback,
+              outputDir: job.saveDir,
+              outputFilename: path.basename(job.filename, path.extname(job.filename)),
+            });
+
+            const convRes = await runMediaConversion({
+              jobId: `std-${jobId}`,
+              ffmpegPath: this.opts.enginePaths.ffmpeg,
+              ffprobePath: this.opts.enginePaths.ffprobe,
+              inputPath: producedPath,
+              outputDir: job.saveDir,
+              outputFilename: path.basename(job.filename, path.extname(job.filename)),
+              options: stdOpts,
+              hwReport,
+              onSpawned: (proc) => this.processTracker.register(proc, 'ffmpeg'),
+              signal: activeExec?.abortController.signal,
+              onProgress: (ev) => {
+                this.opts.repo.updateDownloadProgress(jobId, {
+                  progress: ev.progress,
+                  downloadedBytes: job!.downloadedBytes,
+                  speedBps: 0,
+                  etaSec: ev.etaSec,
+                });
+                const updated = this.opts.repo.getDownload(jobId);
+                if (updated) this.emit('job:updated', updated);
+              },
+            });
+            finalProducedPath = convRes.outputPath;
+          }
+        }
       }
     }
 
-    // Move into final directory if still inside tempDir
+    // Final verification stage (existence, non-empty)
+    if (job.state !== 'verifying') {
+      job = this.opts.repo.transitionDownloadState(jobId, 'verifying', {
+        speedBps: 0,
+        etaSec: 0,
+      });
+      this.emit('job:updated', job);
+    }
+
+    // Move into final directory if still inside tempDir (case-insensitive check on Windows)
     let finalPath = finalProducedPath;
-    if (path.resolve(finalProducedPath).startsWith(path.resolve(tempDir))) {
+    if (this.isPathInsideDir(finalProducedPath, tempDir)) {
       const producedExt = path.extname(finalProducedPath);
       const desiredStem = path.basename(job.filename, path.extname(job.filename));
       const candidateName = clampFilenameForDirectory(
@@ -966,9 +1289,7 @@ export class DownloadController extends EventEmitter {
 
     const finalSize = fs.statSync(finalPath).size;
     // Clean up verified job-owned temp dir
-    try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    } catch {}
+    this.safeRemoveJobTempDir(tempDir, jobId);
 
     const completed = this.opts.repo.transitionDownloadState(
       jobId,
@@ -1070,19 +1391,28 @@ export class DownloadController extends EventEmitter {
     const job = this.opts.repo.getDownload(jobId);
     if (!job) return null;
 
+    // Never attempt to pause during non-pausable post-processing or terminal stages
+    const pausableStates = new Set(['queued', 'connecting', 'downloading', 'pausing', 'retrying', 'interrupted']);
+    if (!pausableStates.has(job.state)) {
+      return job;
+    }
+
     const exec = this.activeDownloads.get(jobId);
     if (exec) {
       exec.intent = 'pausing';
-      if (job.state === 'downloading' || job.state === 'connecting' || job.state === 'queued') {
+      if (job.state === 'downloading' || job.state === 'connecting' || job.state === 'queued' || job.state === 'retrying') {
         const pausing = this.opts.repo.transitionDownloadState(jobId, 'pausing', { speedBps: 0, etaSec: null });
         this.emit('job:updated', pausing);
       }
-      if (exec.gid) await this.aria2.pause(exec.gid);
+      if (exec.gid) {
+        await this.aria2.pause(exec.gid);
+        await this.aria2.remove(exec.gid);
+      }
       exec.abortController.abort();
       // Give active runner a moment, then guarantee paused state
       const after = this.opts.repo.getDownload(jobId);
       if (after && after.state === 'pausing') {
-        const paused = this.opts.repo.transitionDownloadState(jobId, 'paused', { speedBps: 0, etaSec: null });
+        const paused = this.opts.repo.transitionDownloadState(jobId, 'paused', { engineGid: null, speedBps: 0, etaSec: null });
         this.emit('job:updated', paused);
         return paused;
       }
@@ -1090,7 +1420,7 @@ export class DownloadController extends EventEmitter {
     }
 
     if (job.state === 'queued' || job.state === 'retrying' || job.state === 'interrupted') {
-      const paused = this.opts.repo.transitionDownloadState(jobId, 'paused', { speedBps: 0, etaSec: null });
+      const paused = this.opts.repo.transitionDownloadState(jobId, 'paused', { engineGid: null, speedBps: 0, etaSec: null });
       this.emit('job:updated', paused);
       return paused;
     }
@@ -1102,6 +1432,27 @@ export class DownloadController extends EventEmitter {
     if (!job) return null;
     if (job.state === 'paused' || job.state === 'interrupted' || job.state === 'failed' || job.state === 'cancelled') {
       const queued = this.opts.repo.transitionDownloadState(jobId, 'queued', {
+        engineGid: null,
+        retryCount: 0,
+        errorCode: null,
+        errorMessage: null,
+      });
+      this.emit('job:updated', queued);
+      void this.pumpQueue();
+      return queued;
+    }
+    if (job.state === 'unsupported') {
+      // Allow re-analyzing an unsupported job (e.g. after transient extractor or network failure)
+      let nextMeta: Record<string, unknown> = { needsAnalysis: true };
+      if (job.metadataJson) {
+        try {
+          nextMeta = { ...(JSON.parse(job.metadataJson) as Record<string, unknown>), needsAnalysis: true };
+        } catch {}
+      }
+      this.opts.repo.updateDownloadMetadataJson(job.id, JSON.stringify(nextMeta));
+      this.opts.repo.transitionDownloadState(jobId, 'analyzing', { errorCode: null, errorMessage: null });
+      const queued = this.opts.repo.transitionDownloadState(jobId, 'queued', {
+        engineGid: null,
         retryCount: 0,
         errorCode: null,
         errorMessage: null,
@@ -1163,10 +1514,8 @@ export class DownloadController extends EventEmitter {
       this.emit('job:updated', cancelled);
     }
 
-    if (cleanupTemp && job.tempDir && job.tempDir.includes('.novafetch-tmp')) {
-      try {
-        fs.rmSync(job.tempDir, { recursive: true, force: true });
-      } catch {}
+    if (cleanupTemp) {
+      this.safeRemoveJobTempDir(job.tempDir, jobId);
     }
     return this.opts.repo.getDownload(jobId);
   }
@@ -1176,9 +1525,12 @@ export class DownloadController extends EventEmitter {
     if (!job) return;
     if (isActiveDownloadState(job.state) || job.state === 'queued') {
       await this.cancelDownload(jobId, true);
+    } else {
+      // Also clean up any leftover partial temp staging for paused/interrupted/failed/cancelled jobs
+      this.safeRemoveJobTempDir(job.tempDir, jobId);
     }
     if (deleteDownloadedFile && job.finalPath && fs.existsSync(job.finalPath)) {
-      fs.rmSync(job.finalPath, { force: true });
+      fs.rmSync(job.finalPath, { recursive: true, force: true });
     }
     this.speedHistory.delete(jobId);
     this.opts.repo.deleteDownloadRecord(jobId);
@@ -1207,6 +1559,8 @@ export class DownloadController extends EventEmitter {
     if (exec?.gid) {
       await this.aria2.setJobSpeedLimit(exec.gid, speedLimitBps);
     }
+    const updated = this.opts.repo.getDownload(jobId);
+    if (updated) this.emit('job:updated', updated);
   }
 
   // --- Standalone Media Converter Queue ---
@@ -1253,6 +1607,15 @@ export class DownloadController extends EventEmitter {
     if (ac) ac.abort();
     const updated = this.opts.repo.updateConversionJob(id, { state: 'cancelled', fps: 0, speedRatio: 0, etaSec: null });
     if (updated) this.emit('conversion:updated', updated);
+  }
+
+  public deleteConversionJob(id: string): void {
+    const idx = this.conversionQueue.indexOf(id);
+    if (idx >= 0) this.conversionQueue.splice(idx, 1);
+    const ac = this.activeConversions.get(id);
+    if (ac) ac.abort();
+    this.opts.repo.deleteConversionJob(id);
+    this.emit('conversion:removed', id);
   }
 
   public retryConversion(id: string): ConversionJobRecord | null {

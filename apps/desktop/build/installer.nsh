@@ -5,8 +5,8 @@
 ; 4. Launches NovaFetch directly onto the "Add to Chrome" tab on first install
 
 !macro customInstall
-  ; Register Chrome/Edge/Brave/Opera/Vivaldi Native Messaging Host silently
-  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$INSTDIR\resources\register-native-host.ps1" -InstDir "$INSTDIR" -LocalAppData "$LOCALAPPDATA"'
+  ; Register Chrome/Edge/Brave/Opera/Vivaldi Native Messaging Host silently (pass trailing \. to prevent backslash quote escaping on drive roots)
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$INSTDIR\resources\register-native-host.ps1" -InstDir "$INSTDIR\." -LocalAppData "$LOCALAPPDATA"'
 
   ; Register magnet: protocol in HKCU so NovaFetch handles magnet links out of the box
   WriteRegStr HKCU "Software\Classes\magnet" "" "URL:Magnet Protocol"
@@ -22,6 +22,12 @@
   DeleteRegKey HKCU "Software\Vivaldi\NativeMessagingHosts\com.novafetch.native_host"
   DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\com.novafetch.native_host"
   DeleteRegKey HKCU "Software\Opera Software\Opera Stable\NativeMessagingHosts\com.novafetch.native_host"
+
+  ; Remove magnet: protocol handler on uninstall only if it still points to NovaFetch
+  ReadRegStr $0 HKCU "Software\Classes\magnet\shell\open\command" ""
+  ${If} $0 == '"$INSTDIR\NovaFetch.exe" "%1"'
+    DeleteRegKey HKCU "Software\Classes\magnet"
+  ${EndIf}
 !macroend
 
 !macro customFinishPage
@@ -31,11 +37,13 @@
     ${else}
       StrCpy $1 "--show-add-to-chrome"
     ${endif}
-    ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
+    ; Launch NovaFetch.exe directly (not .lnk) so command-line arguments like --show-add-to-chrome are preserved
+    ${StdUtils.ExecShellAsUser} $0 "$INSTDIR\NovaFetch.exe" "open" "$1"
   FunctionEnd
 
   Function OpenAddToChromeTabAfterInstall
-    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$INSTDIR\resources\register-native-host.ps1" -InstDir "$INSTDIR" -LocalAppData "$LOCALAPPDATA" -OpenChromeTab'
+    ; Launch as non-elevated user so Chrome is never opened as Administrator
+    ${StdUtils.ExecShellAsUser} $0 "powershell.exe" "open" '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$INSTDIR\resources\register-native-host.ps1" -InstDir "$INSTDIR\." -LocalAppData "$LOCALAPPDATA" -OpenChromeTab'
   FunctionEnd
 
   !define MUI_FINISHPAGE_RUN

@@ -84,7 +84,8 @@ export function buildAdaptiveDefaultSettings(defaultDownloadDir?: string): AppSe
       defaultSourceQuality: 'best',
       defaultVideoFormat: 'mp4',
       defaultAudioFormat: 'mp3',
-      defaultPresetId: 'original-quality',
+      defaultPresetId: 'max-compatibility',
+      standardizeVideoToH264Mp4: true,
       hardwareAccel: 'auto',
       allowCpuFallback: true,
       keepOriginalMedia: false,
@@ -461,6 +462,12 @@ export class NovaFetchRepository {
       .run(priority, speedLimitBps, new Date().toISOString(), id);
   }
 
+  public updateDownloadMetadataJson(id: string, metadataJson: string | null): void {
+    this.database.db
+      .prepare('UPDATE download_jobs SET metadata_json = ?, updated_at = ? WHERE id = ?')
+      .run(metadataJson, new Date().toISOString(), id);
+  }
+
   public deleteDownloadRecord(id: string): void {
     this.database.db.prepare('DELETE FROM download_jobs WHERE id = ?').run(id);
   }
@@ -563,6 +570,22 @@ export class NovaFetchRepository {
       );
   }
 
+  public getMediaMetadata(downloadJobId: string): {
+    formatsJson: string | null;
+    subtitlesJson: string | null;
+    audioLanguagesJson: string | null;
+  } | null {
+    const row = this.database.db
+      .prepare('SELECT formats_json, subtitles_json, audio_languages_json FROM media_metadata WHERE download_job_id = ?')
+      .get(downloadJobId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      formatsJson: row.formats_json ? String(row.formats_json) : null,
+      subtitlesJson: row.subtitles_json ? String(row.subtitles_json) : null,
+      audioLanguagesJson: row.audio_languages_json ? String(row.audio_languages_json) : null,
+    };
+  }
+
   // --- Conversion Jobs ---
 
   public insertConversionJob(job: ConversionJobRecord): ConversionJobRecord {
@@ -621,7 +644,12 @@ export class NovaFetchRepository {
       ...cur,
       ...patch,
       updatedAt: now,
-      completedAt: patch.state === 'completed' ? (patch.completedAt ?? now) : (patch.completedAt ?? cur.completedAt),
+      completedAt:
+        'completedAt' in patch
+          ? (patch.completedAt ?? null)
+          : patch.state === 'completed'
+            ? now
+            : cur.completedAt,
     };
     this.database.db
       .prepare(`
@@ -656,16 +684,32 @@ export class NovaFetchRepository {
     }
     try {
       const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
-      return AppSettingsSchema.parse({
-        general: { ...defaults.general, ...(parsed.general as object | undefined) },
-        downloads: { ...defaults.downloads, ...(parsed.downloads as object | undefined) },
-        media: { ...defaults.media, ...(parsed.media as object | undefined) },
-        browser: { ...defaults.browser, ...(parsed.browser as object | undefined) },
-        privacy: { ...defaults.privacy, ...(parsed.privacy as object | undefined) },
-        advanced: { ...defaults.advanced, ...(parsed.advanced as object | undefined) },
-      });
+      // Validate each section independently so one malformed key never wipes all user settings
+      const safeSection = <K extends keyof AppSettings>(key: K): AppSettings[K] => {
+        const merged = { ...defaults[key], ...(parsed[key] as object | undefined) };
+        const res = AppSettingsSchema.shape[key].safeParse(merged);
+        if (res.success) return res.data as AppSettings[K];
+        // Salvage valid individual fields inside the section
+        const out = { ...defaults[key] } as Record<string, unknown>;
+        const rawSec = (parsed[key] ?? {}) as Record<string, unknown>;
+        const shape = AppSettingsSchema.shape[key].shape as Record<string, { safeParse: (v: unknown) => { success: boolean; data?: unknown } }>;
+        for (const fieldKey of Object.keys(shape)) {
+          if (fieldKey in rawSec) {
+            const fieldRes = shape[fieldKey]!.safeParse(rawSec[fieldKey]);
+            if (fieldRes.success) out[fieldKey] = fieldRes.data;
+          }
+        }
+        return out as AppSettings[K];
+      };
+      return {
+        general: safeSection('general'),
+        downloads: safeSection('downloads'),
+        media: safeSection('media'),
+        browser: safeSection('browser'),
+        privacy: safeSection('privacy'),
+        advanced: safeSection('advanced'),
+      };
     } catch {
-      this.saveSettings(defaults);
       return defaults;
     }
   }
@@ -886,18 +930,24 @@ export class NovaFetchRepository {
       const downloads = this.listDownloads();
       for (const job of downloads) {
         if (!isRecoverableOnRestart(job.state)) continue;
-        const nextState: DownloadState =
-          autoResumeOnStartup && job.supportsResume ? 'queued' : 'interrupted';
+        // Always transition active/crashed states to 'interrupted' first (clearing stale engineGid),
+        // then optionally to 'queued' so we respect ALLOWED_DOWNLOAD_TRANSITIONS without crashing startup.
         this.transitionDownloadState(
           job.id,
-          nextState,
-          { speedBps: 0, etaSec: null },
-          nextState === 'queued'
-            ? 'Recovered on startup and re-queued automatically'
-            : 'Interrupted by unexpected shutdown; ready to resume',
+          'interrupted',
+          { engineGid: null, speedBps: 0, etaSec: null },
+          'Interrupted by unexpected shutdown; ready to resume',
         );
         report.recoveredDownloads.push(job.id);
-        if (nextState === 'queued') report.autoQueuedDownloads.push(job.id);
+        if (autoResumeOnStartup && job.supportsResume) {
+          this.transitionDownloadState(
+            job.id,
+            'queued',
+            { engineGid: null, speedBps: 0, etaSec: null },
+            'Recovered on startup and re-queued automatically',
+          );
+          report.autoQueuedDownloads.push(job.id);
+        }
       }
 
       const conversions = this.listConversionJobs(500);

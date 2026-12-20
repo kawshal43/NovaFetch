@@ -78,6 +78,7 @@ function createManifest(opts) {
       type: 'module',
     },
     permissions: [
+      'activeTab',
       'nativeMessaging',
       'downloads',
       'contextMenus',
@@ -160,10 +161,12 @@ async function bundleInto(outDir, storeCompliant) {
 
 async function zipDirectory(sourceDir, outZip) {
   fs.rmSync(outZip, { force: true });
+  // Pass explicit root entries (never '.') so Chrome Web Store ZIP has manifest.json at root without './' prefixes
+  const entries = fs.readdirSync(sourceDir);
   if (process.platform === 'win32') {
-    execFileSync('tar.exe', ['-a', '-c', '-f', outZip, '-C', sourceDir, '.'], { stdio: 'pipe' });
+    execFileSync('tar.exe', ['-a', '-c', '-f', outZip, '-C', sourceDir, ...entries], { stdio: 'pipe' });
   } else {
-    execFileSync('zip', ['-q', '-r', outZip, '.'], { cwd: sourceDir, stdio: 'pipe' });
+    execFileSync('zip', ['-q', '-r', outZip, ...entries], { cwd: sourceDir, stdio: 'pipe' });
   }
 }
 

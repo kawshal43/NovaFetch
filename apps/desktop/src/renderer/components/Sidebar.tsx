@@ -34,8 +34,8 @@ interface NavItem {
 }
 
 export const Sidebar: React.FC = () => {
-  const { activeSection, setSection, downloads, conversions, statsTick, nativeHostStatus } = useAppStore();
-  const browserConnected = statsTick.browserConnected || Boolean(nativeHostStatus?.browserIpc.connectedRecently);
+  const { activeSection, setSection, downloads, conversions, statsTick } = useAppStore();
+  const browserConnected = statsTick.browserConnected;
 
   const counts = {
     all: downloads.length,

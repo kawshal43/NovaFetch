@@ -33,8 +33,8 @@ export const CONVERSION_STATES = [
 export type ConversionState = (typeof CONVERSION_STATES)[number];
 
 export const ALLOWED_DOWNLOAD_TRANSITIONS: Record<DownloadState, readonly DownloadState[]> = {
-  created: ['analyzing', 'awaiting_config', 'queued', 'failed', 'cancelled', 'unsupported'],
-  analyzing: ['awaiting_config', 'queued', 'connecting', 'failed', 'cancelled', 'unsupported'],
+  created: ['analyzing', 'awaiting_config', 'queued', 'failed', 'cancelled', 'interrupted', 'unsupported'],
+  analyzing: ['awaiting_config', 'queued', 'connecting', 'failed', 'cancelled', 'interrupted', 'unsupported'],
   awaiting_config: ['queued', 'connecting', 'cancelled', 'failed'],
   queued: ['connecting', 'downloading', 'pausing', 'paused', 'cancelled', 'failed', 'interrupted'],
   connecting: ['downloading', 'pausing', 'paused', 'retrying', 'failed', 'cancelled', 'interrupted', 'unsupported'],
@@ -44,7 +44,7 @@ export const ALLOWED_DOWNLOAD_TRANSITIONS: Record<DownloadState, readonly Downlo
   retrying: ['queued', 'connecting', 'downloading', 'pausing', 'paused', 'failed', 'cancelled', 'interrupted'],
   merging: ['converting', 'verifying', 'completed', 'failed', 'cancelled', 'interrupted'],
   converting: ['verifying', 'completed', 'failed', 'cancelled', 'interrupted'],
-  verifying: ['completed', 'failed', 'cancelled', 'interrupted'],
+  verifying: ['converting', 'completed', 'failed', 'cancelled', 'interrupted'],
   completed: ['queued'], // allows explicit re-download
   failed: ['queued', 'analyzing', 'retrying', 'cancelled'],
   cancelled: ['queued', 'analyzing'],
@@ -82,6 +82,8 @@ export function isActiveDownloadState(state: DownloadState): boolean {
 
 export function isRecoverableOnRestart(state: DownloadState): boolean {
   return (
+    state === 'created' ||
+    state === 'analyzing' ||
     state === 'connecting' ||
     state === 'downloading' ||
     state === 'pausing' ||

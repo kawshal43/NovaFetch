@@ -16,14 +16,27 @@ const RESERVED_WINDOWS_NAMES = new Set([
 
 // eslint-disable-next-line no-control-regex
 const INVALID_WIN_CHARS = /[<>:"/\\|?*\x00-\x1f]/g;
+// Strip Unicode BiDi override/isolate control chars to prevent RLO filename spoofing (e.g. "photo\u202Egpj.exe")
+const BIDI_CONTROL_CHARS = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
+
+/**
+ * Sanitizes an untrusted media title into a safe filename without truncating on slashes (e.g. "AC/DC - Song").
+ */
+export function sanitizeTitleForFilename(rawTitle: string, ext?: string, fallback = 'download', maxLength = 140): string {
+  const flat = (rawTitle || '').replace(/[/\\]+/g, ' - ').trim();
+  const cleanExt = ext ? ext.replace(/^\.+/, '').trim() : '';
+  const candidate = cleanExt && !flat.toLowerCase().endsWith(`.${cleanExt.toLowerCase()}`) ? `${flat}.${cleanExt}` : flat;
+  return sanitizeFilename(candidate, fallback, maxLength);
+}
 
 /**
  * Sanitizes an untrusted filename for safe storage on Windows NTFS/exFAT/FAT32.
  * Preserves Unicode and Sinhala characters (NFC normalized), removes path separators,
- * guards Windows reserved device names, strips trailing dots/spaces, and clamps length.
+ * guards Windows reserved device names (including multi-dot names like CON.tar.gz),
+ * strips BiDi override chars and trailing dots/spaces, and clamps length.
  */
 export function sanitizeFilename(rawName: string, fallback = 'download', maxLength = 140): string {
-  const normalized = (rawName || '').normalize('NFC').trim();
+  const normalized = (rawName || '').normalize('NFC').replace(BIDI_CONTROL_CHARS, '').trim();
   // Take only basename if an attacker supplied path segments
   const baseOnly = normalized.split(/[/\\]/).filter(Boolean).pop() ?? '';
 
@@ -51,13 +64,14 @@ export function sanitizeFilename(rawName: string, fallback = 'download', maxLeng
   stem = stem.replace(/[.\s]+$/, '');
   if (!stem) stem = fallback;
 
-  // Guard Windows reserved device names (e.g., CON, NUL.mp4, com1)
-  if (RESERVED_WINDOWS_NAMES.has(stem.toUpperCase())) {
+  // Guard Windows reserved device names including multi-dot names (e.g., CON, NUL.mp4, CON.tar.gz, com1)
+  const firstSegment = (stem.split('.')[0] ?? stem).trim().toUpperCase();
+  if (RESERVED_WINDOWS_NAMES.has(stem.toUpperCase()) || RESERVED_WINDOWS_NAMES.has(firstSegment)) {
     stem = `_${stem}`;
   }
 
-  // Clamp codepoint-safely so we never split surrogate pairs
-  const maxStemLen = Math.max(16, maxLength - ext.length);
+  // Clamp codepoint-safely so we never split surrogate pairs or exceed maxLength
+  const maxStemLen = Math.max(1, maxLength - ext.length);
   if (stem.length > maxStemLen) {
     const chars = Array.from(stem);
     let out = '';
@@ -65,7 +79,7 @@ export function sanitizeFilename(rawName: string, fallback = 'download', maxLeng
       if (out.length + ch.length > maxStemLen) break;
       out += ch;
     }
-    stem = out.replace(/[.\s]+$/, '') || fallback;
+    stem = out.replace(/[.\s]+$/, '') || fallback.slice(0, maxStemLen);
   }
 
   return `${stem}${ext}`;
@@ -79,8 +93,8 @@ export function clampFilenameForDirectory(dirPath: string, filename: string, max
   const sepLen = dirPath.endsWith('\\') || dirPath.endsWith('/') ? 0 : 1;
   const available = maxFullPath - dirPath.length - sepLen;
   if (available >= safeName.length) return safeName;
-  const targetLen = Math.max(24, available);
-  return sanitizeFilename(safeName, 'download', targetLen);
+  const targetLen = Math.max(8, available);
+  return sanitizeFilename(safeName, 'dl', targetLen);
 }
 
 /**
@@ -124,7 +138,7 @@ export interface FilenameTemplateVars {
 export function renderFilenameTemplate(template: string, vars: FilenameTemplateVars): string {
   const nowDate = vars.date ?? new Date().toISOString().slice(0, 10);
   const map: Record<string, string> = {
-    title: vars.title ?? 'download',
+    title: (vars.title ?? 'download').replace(/[/\\]+/g, ' - '),
     resolution: vars.resolution ?? '',
     fps: vars.fps !== undefined ? `${vars.fps}fps` : '',
     ext: (vars.ext ?? '').replace(/^\./, ''),
@@ -132,7 +146,7 @@ export function renderFilenameTemplate(template: string, vars: FilenameTemplateV
     site: vars.site ?? '',
     date: nowDate,
     codec: vars.codec ?? '',
-    uploader: vars.uploader ?? '',
+    uploader: (vars.uploader ?? '').replace(/[/\\]+/g, ' - '),
   };
 
   let rendered = template.replace(/\{([a-zA-Z0-9_]+)\}/g, (_match, key: string) => map[key] ?? '');

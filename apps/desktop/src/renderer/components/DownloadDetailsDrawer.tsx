@@ -16,18 +16,30 @@ export const DownloadDetailsDrawer: React.FC = () => {
   useEffect(() => {
     if (!job) return;
     setLimitKbps(String(Math.round((job.speedLimitBps || 0) / 1024)));
+  }, [job?.id, job?.speedLimitBps]);
+
+  useEffect(() => {
+    if (!job) return;
+    const isTerminal =
+      job.state === 'completed' ||
+      job.state === 'failed' ||
+      job.state === 'cancelled' ||
+      job.state === 'unsupported';
     let cancelled = false;
     const load = async () => {
-      const [h, s] = await Promise.all([
-        window.novafetch.downloads.history(job.id),
-        window.novafetch.downloads.speedHistory(job.id),
-      ]);
-      if (!cancelled) {
-        setHistory(h);
-        setSpeedSamples(s);
-      }
+      try {
+        const [h, s] = await Promise.all([
+          window.novafetch.downloads.history(job.id),
+          window.novafetch.downloads.speedHistory(job.id),
+        ]);
+        if (!cancelled) {
+          setHistory(h);
+          setSpeedSamples(s);
+        }
+      } catch {}
     };
     void load();
+    if (isTerminal) return () => { cancelled = true; };
     const timer = setInterval(() => { void load(); }, 1000);
     return () => {
       cancelled = true;
@@ -37,7 +49,14 @@ export const DownloadDetailsDrawer: React.FC = () => {
 
   if (!job) return null;
 
-  const conversionInfo = job.conversionJson ? (JSON.parse(job.conversionJson) as { mode?: string; outputFormat?: string; presetId?: string }) : null;
+  const conversionInfo = (() => {
+    if (!job.conversionJson) return null;
+    try {
+      return JSON.parse(job.conversionJson) as { mode?: string; outputFormat?: string; presetId?: string };
+    } catch {
+      return null;
+    }
+  })();
 
   const applySpeedLimit = async () => {
     const kbps = Math.max(0, Number(limitKbps) || 0);
@@ -159,7 +178,7 @@ export const DownloadDetailsDrawer: React.FC = () => {
               </button>
             </>
           )}
-          {(job.state === 'failed' || job.state === 'interrupted' || job.state === 'cancelled') && (
+          {(job.state === 'failed' || job.state === 'interrupted' || job.state === 'cancelled' || job.state === 'unsupported') && (
             <button
               type="button"
               onClick={() => void window.novafetch.downloads.retry(job.id)}

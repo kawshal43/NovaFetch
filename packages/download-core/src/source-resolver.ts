@@ -7,7 +7,9 @@ import {
   type SubtitleOption,
   extractSiteLabel,
   inferSourceKindFromUrl,
+  isYouTubeUrl,
   sanitizeFilename,
+  sanitizeTitleForFilename,
   validateDownloadUrl,
 } from '@novafetch/shared';
 import type { ResolvedEnginePaths } from './engine-paths.js';
@@ -23,10 +25,151 @@ export interface ResolveSourceOptions {
   timeoutMs?: number;
 }
 
+const KNOWN_VIDEO_PLATFORM_DOMAINS = [
+  'youtube.com',
+  'youtu.be',
+  'youtube-nocookie.com',
+  'vimeo.com',
+  'tiktok.com',
+  'twitch.tv',
+  'facebook.com',
+  'fb.watch',
+  'instagram.com',
+  'twitter.com',
+  'x.com',
+  'reddit.com',
+  'dailymotion.com',
+  'dai.ly',
+  'soundcloud.com',
+  'bilibili.com',
+  'rumble.com',
+  'streamable.com',
+  'loom.com',
+] as const;
+
+function isFacebookHost(host: string): boolean {
+  const h = host.toLowerCase();
+  return h === 'facebook.com' || h.endsWith('.facebook.com');
+}
+
+/**
+ * Rewrites Facebook desktop/mobile URL variants that yt-dlp rejects as Unsupported URL
+ * (/reels/<id>/, /<user>/reel/<id>/, /watch/<id>/, /videos/<id>/) into canonical URLs
+ * supported by yt-dlp's [facebook] / [facebook:reel] extractors.
+ */
+export function canonicalizeFacebookUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (!isFacebookHost(host)) return rawUrl;
+
+    for (const param of Array.from(parsed.searchParams.keys())) {
+      if (
+        param.startsWith('__cft__') ||
+        param === '__tn__' ||
+        param === 'ref' ||
+        param === 'notif_id' ||
+        param === 'notif_t' ||
+        param === 'acontext' ||
+        param === 'mibextid' ||
+        param === 'rdid' ||
+        param === 'comment_tracking'
+      ) {
+        parsed.searchParams.delete(param);
+      }
+    }
+    parsed.hash = '';
+
+    const p = parsed.pathname;
+    const reelMatch = p.match(/^\/(?:[^/]+\/)?reels?\/(\d{5,})(?:\/|$)/i);
+    if (reelMatch?.[1]) {
+      return `https://www.facebook.com/reel/${reelMatch[1]}/`;
+    }
+    const watchOrVideosId = p.match(/^\/(?:watch|videos)\/(\d{5,})(?:\/|$)/i);
+    if (watchOrVideosId?.[1]) {
+      return `https://www.facebook.com/watch/?v=${watchOrVideosId[1]}`;
+    }
+    const vParam = parsed.searchParams.get('v');
+    if (vParam && /^\d{5,}$/.test(vParam) && /^\/(?:watch(?:\/live)?\/?|video\.php)$/i.test(p)) {
+      return `https://www.facebook.com/watch/?v=${vParam}`;
+    }
+    if (host !== 'www.facebook.com') {
+      parsed.hostname = 'www.facebook.com';
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+async function resolveFacebookShareRedirectIfNeeded(rawUrl: string): Promise<string> {
+  const canonical = canonicalizeFacebookUrl(rawUrl);
+  try {
+    const parsed = new URL(canonical);
+    const host = parsed.hostname.toLowerCase();
+    const isShareLink =
+      (isFacebookHost(host) && /^\/share\/[rvp]\/[^/]+/i.test(parsed.pathname)) ||
+      host === 'fb.watch' ||
+      host.endsWith('.fb.watch');
+    if (!isShareLink) return canonical;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch(canonical, {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+          Range: 'bytes=0-0',
+        },
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      await res.body?.cancel().catch(() => {});
+      if (res.url && res.url !== canonical) {
+        const dest = canonicalizeFacebookUrl(res.url);
+        const destParsed = new URL(dest);
+        if (
+          isFacebookHost(destParsed.hostname) &&
+          !/^\/login/i.test(destParsed.pathname) &&
+          !destParsed.searchParams.has('_fb_noscript') &&
+          (/^\/reel\/\d{5,}/i.test(destParsed.pathname) ||
+            (destParsed.pathname.startsWith('/watch') && /^\d{5,}$/.test(destParsed.searchParams.get('v') ?? '')) ||
+            /\/videos\/(?:[^/]+\/)?\d{5,}/i.test(destParsed.pathname) ||
+            /\/posts\/[^/]+/i.test(destParsed.pathname) ||
+            /\/permalink\/\d+/i.test(destParsed.pathname))
+        ) {
+          return dest;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {}
+  return canonical;
+}
+
+function isKnownVideoPlatformUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'ted.com' || host.endsWith('.ted.com')) {
+      return /^\/talks\//i.test(parsed.pathname);
+    }
+    return KNOWN_VIDEO_PLATFORM_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}
+
 function isExplicitPlaylistUrl(rawUrl: string): boolean {
-  // Never treat YouTube auto-generated Mix/Radio URLs or single watch?v=... links as playlists
+  // Never treat YouTube auto-generated Mix/Radio URLs as playlists
   if (/[?&]list=RD/i.test(rawUrl) || /[?&]start_radio=1/i.test(rawUrl)) {
     return false;
+  }
+  // Support explicit YouTube playlists (?list=PL/OL/UU/LL...) even alongside v= when allowPlaylist is true
+  if (/[?&]list=(PL|OL|UU|LL|FL|WL)[a-zA-Z0-9_-]+/i.test(rawUrl)) {
+    return true;
   }
   if (/[?&]v=[a-zA-Z0-9_-]+/i.test(rawUrl)) {
     return false;
@@ -86,8 +229,10 @@ async function probeHttpHeaders(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     let res = await fetch(url, { method: 'HEAD', headers: reqHeaders, redirect: 'follow', signal: controller.signal });
+    let usedRangeProbe = false;
     // Some servers/CDNs reject HEAD (405/501/400/403 on GET-signed URLs) — fall back to a 1-byte Range GET
     if (res.status === 405 || res.status === 501 || res.status === 400 || res.status === 403) {
+      usedRangeProbe = true;
       res = await fetch(url, {
         method: 'GET',
         headers: { ...reqHeaders, Range: 'bytes=0-0' },
@@ -95,6 +240,17 @@ async function probeHttpHeaders(
         signal: controller.signal,
       });
       await res.body?.cancel().catch(() => {});
+      // If Range: bytes=0-0 returned 416 (e.g. 0-byte file or Range unsupported), retry plain GET header inspection
+      if (res.status === 416) {
+        usedRangeProbe = false;
+        res = await fetch(url, {
+          method: 'GET',
+          headers: reqHeaders,
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        await res.body?.cancel().catch(() => {});
+      }
     }
 
     // Validate final redirect URL scheme for security
@@ -109,7 +265,8 @@ async function probeHttpHeaders(
       const m = contentRange.match(/\/(\d+)$/);
       if (m?.[1]) contentLength = Number(m[1]);
     }
-    if (contentLength === null) {
+    // Never treat the 1-byte Content-Length of a 206 Range probe (with missing or wildcard Content-Range) as the total file size!
+    if (contentLength === null && !(usedRangeProbe && res.status === 206)) {
       const cl = res.headers.get('content-length');
       if (cl && /^\d+$/.test(cl)) contentLength = Number(cl);
     }
@@ -133,23 +290,62 @@ async function probeHttpHeaders(
   }
 }
 
-function classifyYtDlpError(stderr: string): { isDrm: boolean; message: string } {
+function classifyYtDlpError(stderr: string): { isDrm: boolean; isTransient: boolean; message: string } {
   const lower = stderr.toLowerCase();
-  if (lower.includes('drm') || lower.includes('widevine') || lower.includes('playready') || lower.includes('encrypted')) {
+  if (
+    lower.includes('this video is drm protected') ||
+    lower.includes('drm protected') ||
+    lower.includes('widevine') ||
+    lower.includes('playready') ||
+    lower.includes('fairplay')
+  ) {
     return {
       isDrm: true,
+      isTransient: false,
       message: 'This media is DRM-protected. NovaFetch does not bypass DRM or copy protection.',
     };
   }
-  if (lower.includes('login') || lower.includes('sign in') || lower.includes('private video') || lower.includes('members-only') || lower.includes('cookies')) {
+  if (
+    lower.includes('http error 429') ||
+    lower.includes('too many requests') ||
+    lower.includes('sign in to confirm you’re not a bot') ||
+    lower.includes("sign in to confirm you're not a bot") ||
+    lower.includes('timed out') ||
+    lower.includes('connection reset') ||
+    lower.includes('temporary failure') ||
+    lower.includes('http error 5')
+  ) {
+    const cleanLine = stderr
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('ERROR:'))
+      .pop();
     return {
       isDrm: false,
+      isTransient: true,
+      message: cleanLine
+        ? cleanLine.replace(/^ERROR:\s*/, '')
+        : 'Temporary network or rate-limit error while analyzing this URL. Please retry.',
+    };
+  }
+  if (
+    lower.includes('private video') ||
+    lower.includes('members-only') ||
+    lower.includes('login required') ||
+    lower.includes('sign in to confirm your age') ||
+    lower.includes('this video is private') ||
+    lower.includes('requires authentication')
+  ) {
+    return {
+      isDrm: false,
+      isTransient: false,
       message: 'This media requires authentication or is private. NovaFetch only downloads publicly accessible or authorized media.',
     };
   }
   if (lower.includes('unsupported url')) {
     return {
       isDrm: false,
+      isTransient: false,
       message: 'This URL is not a supported media source or downloadable file.',
     };
   }
@@ -160,22 +356,27 @@ function classifyYtDlpError(stderr: string): { isDrm: boolean; message: string }
     .pop();
   return {
     isDrm: false,
+    isTransient: false,
     message: cleanLine ? cleanLine.replace(/^ERROR:\s*/, '') : stderr.trim().slice(0, 300) || 'Failed to analyze media URL',
   };
 }
 
 export async function analyzeWithYtDlp(
-  url: string,
+  rawUrl: string,
   options: ResolveSourceOptions,
   flatPlaylist = false,
 ): Promise<AnalyzedSource> {
+  const url = await resolveFacebookShareRedirectIfNeeded(rawUrl);
   const args: string[] = [
     '--dump-single-json',
     '--no-warnings',
     '--no-color',
     '--skip-download',
-    '--js-runtimes', `deno:${options.enginePaths.deno}`,
   ];
+  // Only pass Deno JS challenge runtime on YouTube where EJS n-sig solving is required; saves startup latency on Facebook/TikTok/Vimeo/etc.
+  if (isYouTubeUrl(url)) {
+    args.push('--js-runtimes', `deno:${options.enginePaths.deno}`);
+  }
   if (flatPlaylist) {
     args.push('--flat-playlist');
   } else {
@@ -204,16 +405,32 @@ export async function analyzeWithYtDlp(
     const isPlaylist = info._type === 'playlist' || Array.isArray(info.entries);
 
     if (isPlaylist && Array.isArray(info.entries)) {
+      const isYtPlaylist = /youtube/i.test(site) || /youtube\.com|youtu\.be/i.test(url);
       const playlistItems: PlaylistItemSummary[] = (info.entries as Array<Record<string, unknown>>)
         .filter(Boolean)
-        .map((entry, idx) => ({
-          index: idx + 1,
-          id: String(entry.id ?? idx + 1),
-          title: String(entry.title ?? `Item ${idx + 1}`),
-          url: String(entry.webpage_url ?? entry.url ?? url),
-          durationSec: typeof entry.duration === 'number' ? entry.duration : undefined,
-          thumbnail: typeof entry.thumbnail === 'string' ? entry.thumbnail : undefined,
-        }));
+        .map((entry, idx) => {
+          const rawEntryUrl = String(entry.webpage_url ?? entry.url ?? '');
+          let resolvedItemUrl = url;
+          if (/^https?:\/\//i.test(rawEntryUrl)) {
+            resolvedItemUrl = rawEntryUrl;
+          } else if (isYtPlaylist && typeof entry.id === 'string' && entry.id.trim()) {
+            resolvedItemUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(entry.id.trim())}`;
+          } else if (rawEntryUrl) {
+            try {
+              resolvedItemUrl = new URL(rawEntryUrl, url).toString();
+            } catch {
+              resolvedItemUrl = url;
+            }
+          }
+          return {
+            index: idx + 1,
+            id: String(entry.id ?? idx + 1),
+            title: String(entry.title ?? `Item ${idx + 1}`),
+            url: resolvedItemUrl,
+            durationSec: typeof entry.duration === 'number' ? entry.duration : undefined,
+            thumbnail: typeof entry.thumbnail === 'string' ? entry.thumbnail : undefined,
+          };
+        });
 
       return {
         url,
@@ -221,7 +438,7 @@ export async function analyzeWithYtDlp(
         sourceKind: 'media_website',
         engine: 'yt-dlp',
         title,
-        filename: sanitizeFilename(`${title}.mp4`),
+        filename: sanitizeTitleForFilename(title, 'mp4'),
         site,
         supportsResume: true,
         thumbnail: typeof info.thumbnail === 'string' ? info.thumbnail : playlistItems[0]?.thumbnail,
@@ -234,29 +451,53 @@ export async function analyzeWithYtDlp(
     }
 
     const rawFormats = Array.isArray(info.formats) ? (info.formats as Array<Record<string, unknown>>) : [];
+    const durationSec = typeof info.duration === 'number' && info.duration > 0 ? info.duration : undefined;
+    const AUDIO_ONLY_EXTS = new Set(['mp3', 'm4a', 'wav', 'ogg', 'opus', 'aac', 'flac', 'aiff', 'weba']);
     const formats: MediaFormatOption[] = rawFormats
       .filter((f) => typeof f.format_id === 'string')
       .map((f) => {
-        const vcodec = typeof f.vcodec === 'string' ? f.vcodec : 'none';
-        const acodec = typeof f.acodec === 'string' ? f.acodec : 'none';
+        const rawVcodec = typeof f.vcodec === 'string' ? f.vcodec : null;
+        const rawAcodec = typeof f.acodec === 'string' ? f.acodec : null;
+        const extLower = String(f.ext ?? info.ext ?? 'mp4').toLowerCase();
         const width = typeof f.width === 'number' ? f.width : undefined;
         const height = typeof f.height === 'number' ? f.height : undefined;
+        // Facebook/Instagram/HLS/X often emit vcodec: null (unknown) rather than 'none' — only literal 'none' means absent stream!
+        const hasVideo =
+          rawVcodec !== null
+            ? rawVcodec !== 'none'
+            : Boolean(width || height || (!AUDIO_ONLY_EXTS.has(extLower) && rawAcodec === null));
+        const hasAudio =
+          rawAcodec !== null
+            ? rawAcodec !== 'none'
+            : Boolean(AUDIO_ONLY_EXTS.has(extLower) || (rawVcodec === null && !AUDIO_ONLY_EXTS.has(extLower)));
+        const tbrKbps = typeof f.tbr === 'number' && f.tbr > 0 ? Math.round(f.tbr) : undefined;
+        const vbrKbps = typeof f.vbr === 'number' && f.vbr > 0 ? Math.round(f.vbr) : undefined;
+        const abrKbps = typeof f.abr === 'number' && f.abr > 0 ? Math.round(f.abr) : undefined;
+        const exactBytes = typeof f.filesize === 'number' && f.filesize > 0 ? f.filesize : undefined;
+        let approxBytes = typeof f.filesize_approx === 'number' && f.filesize_approx > 0 ? f.filesize_approx : undefined;
+        // When DASH platforms (e.g. Facebook) omit exact byte lengths, estimate honestly from bitrate × duration
+        if (!exactBytes && !approxBytes && durationSec) {
+          const effectiveKbps = tbrKbps ?? (hasVideo ? vbrKbps : abrKbps) ?? vbrKbps ?? abrKbps;
+          if (effectiveKbps && effectiveKbps > 0) {
+            approxBytes = Math.round(durationSec * effectiveKbps * 125);
+          }
+        }
         return {
           formatId: String(f.format_id),
-          ext: String(f.ext ?? info.ext ?? 'mp4'),
+          ext: extLower,
           resolution: width && height ? `${width}x${height}` : typeof f.resolution === 'string' ? f.resolution : undefined,
           width,
           height,
           fps: typeof f.fps === 'number' ? f.fps : undefined,
-          vcodec: vcodec !== 'none' ? vcodec : undefined,
-          acodec: acodec !== 'none' ? acodec : undefined,
-          tbrKbps: typeof f.tbr === 'number' ? Math.round(f.tbr) : undefined,
-          vbrKbps: typeof f.vbr === 'number' ? Math.round(f.vbr) : undefined,
-          abrKbps: typeof f.abr === 'number' ? Math.round(f.abr) : undefined,
-          filesizeBytes: typeof f.filesize === 'number' ? f.filesize : undefined,
-          filesizeApproxBytes: typeof f.filesize_approx === 'number' ? f.filesize_approx : undefined,
-          hasVideo: vcodec !== 'none',
-          hasAudio: acodec !== 'none',
+          vcodec: rawVcodec && rawVcodec !== 'none' ? rawVcodec : undefined,
+          acodec: rawAcodec && rawAcodec !== 'none' ? rawAcodec : undefined,
+          tbrKbps,
+          vbrKbps,
+          abrKbps,
+          filesizeBytes: exactBytes,
+          filesizeApproxBytes: approxBytes,
+          hasVideo,
+          hasAudio,
           language: typeof f.language === 'string' ? f.language : undefined,
           formatNote: typeof f.format_note === 'string' ? f.format_note : undefined,
           protocol: typeof f.protocol === 'string' ? f.protocol : undefined,
@@ -301,7 +542,7 @@ export async function analyzeWithYtDlp(
       sourceKind: inferSourceKindFromUrl(url),
       engine: 'yt-dlp',
       title,
-      filename: sanitizeFilename(`${title}.${ext}`),
+      filename: sanitizeTitleForFilename(title, ext),
       site,
       fileSizeBytes: bestSize,
       supportsResume: !info.is_live,
@@ -353,23 +594,28 @@ export async function resolveDownloadSource(rawUrl: string, options: ResolveSour
     };
   }
 
-  const normalizedUrl = checked.normalized;
+  const normalizedUrl = canonicalizeFacebookUrl(checked.normalized);
   const inferred = inferSourceKindFromUrl(normalizedUrl);
   const site = extractSiteLabel(normalizedUrl);
 
   // Magnet, torrent, metalink, FTP -> aria2 directly
   if (inferred === 'magnet' || inferred === 'torrent' || inferred === 'metalink' || inferred === 'ftp') {
     const magnetNameMatch = normalizedUrl.match(/[?&]dn=([^&]+)/i);
-    const title = magnetNameMatch?.[1]
-      ? decodeURIComponent(magnetNameMatch[1].replace(/\+/g, ' '))
-      : filenameFromUrl(normalizedUrl);
+    let title = filenameFromUrl(normalizedUrl);
+    if (magnetNameMatch?.[1]) {
+      try {
+        title = decodeURIComponent(magnetNameMatch[1].replace(/\+/g, ' '));
+      } catch {
+        title = magnetNameMatch[1].replace(/\+/g, ' ');
+      }
+    }
     return {
       url: rawUrl,
       normalizedUrl,
       sourceKind: inferred,
       engine: 'aria2',
       title,
-      filename: sanitizeFilename(title),
+      filename: sanitizeTitleForFilename(title),
       site,
       supportsResume: true,
     };
@@ -384,9 +630,7 @@ export async function resolveDownloadSource(rawUrl: string, options: ResolveSour
   // For non-HLS/DASH HTTP/HTTPS URLs when yt-dlp is not explicitly forced, run a fast HEAD probe first.
   // If the server serves a direct file/media attachment (not HTML and not an HLS/DASH manifest),
   // preserve RFC 5987 UTF-8/Sinhala Content-Disposition filename and route directly to multi-connection aria2.
-  const looksLikeKnownVideoPlatform = /(youtube\.com|youtu\.be|vimeo\.com|tiktok\.com|twitch\.tv|facebook\.com|fb\.watch|instagram\.com|twitter\.com|x\.com|reddit\.com|dailymotion\.com|soundcloud\.com|bilibili\.com|ted\.com\/talks|rumble\.com|streamable\.com|loom\.com)/i.test(
-    normalizedUrl,
-  );
+  const looksLikeKnownVideoPlatform = isKnownVideoPlatformUrl(normalizedUrl);
 
   if (
     options.forceEngine === 'aria2' ||

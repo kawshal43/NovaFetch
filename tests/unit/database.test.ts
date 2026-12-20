@@ -164,4 +164,57 @@ describe('NovaFetchDatabase & Repository', () => {
     expect(repo.listSiteExclusions()).toHaveLength(1);
     db.close();
   });
+
+  it('recovers interrupted downloads with autoResumeOnStartup=true cleanly without throwing', () => {
+    const { db, repo, dbPath } = createTempDb();
+    const activeJob = repo.insertDownload(
+      makeJob({ id: 'job-auto-resume', state: 'downloading', engineGid: 'stale-gid-1', supportsResume: true }),
+    );
+    const analyzingJob = repo.insertDownload(makeJob({ id: 'job-analyzing', state: 'analyzing' }));
+    db.close();
+
+    const reopened = new NovaFetchDatabase(dbPath);
+    const repo2 = new NovaFetchRepository(reopened);
+    const report = repo2.recoverInterruptedJobs(true);
+
+    expect(report.recoveredDownloads).toContain(activeJob.id);
+    expect(report.recoveredDownloads).toContain(analyzingJob.id);
+    const resumed = repo2.getDownload(activeJob.id);
+    expect(resumed?.state).toBe('queued');
+    expect(resumed?.engineGid).toBeNull();
+    reopened.close();
+  });
+
+  it('supports nested SAVEPOINT transactions and salvages valid settings when one field is corrupt', () => {
+    const { db, repo } = createTempDb();
+    try {
+      db.transaction(() => {
+        repo.insertDownload(makeJob({ id: 'outer-ok' }));
+        expect(() =>
+          db.transaction(() => {
+            repo.insertDownload(makeJob({ id: 'inner-rollback' }));
+            throw new Error('inner failure');
+          }),
+        ).toThrow('inner failure');
+      });
+      expect(repo.getDownload('outer-ok')).toBeTruthy();
+      expect(repo.getDownload('inner-rollback')).toBeNull();
+
+      const settings = repo.getSettings('D:\\Downloads');
+      settings.downloads.maxConcurrentDownloads = 6;
+      repo.saveSettings(settings);
+      // Corrupt one field directly in SQLite and confirm sibling valid fields survive
+      const corrupt = { ...settings, general: { ...settings.general, theme: 'neon-invalid' } };
+      db.db.prepare('INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+        'app_settings',
+        JSON.stringify(corrupt),
+        new Date().toISOString(),
+      );
+      const salvaged = repo.getSettings('D:\\Downloads');
+      expect(salvaged.downloads.maxConcurrentDownloads).toBe(6);
+      expect(salvaged.general.theme).toBe('system');
+    } finally {
+      db.close();
+    }
+  });
 });

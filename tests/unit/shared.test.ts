@@ -4,11 +4,15 @@ import {
   canTransitionDownloadState,
   classifyFileCategory,
   clampFilenameForDirectory,
+  EnqueueDownloadRequestSchema,
+  inferSourceKindFromUrl,
   isDangerousFile,
+  isRecoverableOnRestart,
   redactUrlForLogs,
   renderFilenameTemplate,
   resolveCollisionFilename,
   sanitizeFilename,
+  sanitizeTitleForFilename,
   validateDownloadUrl,
   NativeMessageRequestSchema,
 } from '@novafetch/shared';
@@ -25,7 +29,12 @@ describe('Download state machine', () => {
     expect(canTransitionDownloadState('downloading', 'merging')).toBe(true);
     expect(canTransitionDownloadState('merging', 'converting')).toBe(true);
     expect(canTransitionDownloadState('converting', 'verifying')).toBe(true);
+    expect(canTransitionDownloadState('verifying', 'converting')).toBe(true);
     expect(canTransitionDownloadState('verifying', 'completed')).toBe(true);
+    expect(canTransitionDownloadState('created', 'interrupted')).toBe(true);
+    expect(canTransitionDownloadState('analyzing', 'interrupted')).toBe(true);
+    expect(isRecoverableOnRestart('created')).toBe(true);
+    expect(isRecoverableOnRestart('analyzing')).toBe(true);
   });
 
   it('rejects invalid state jumps', () => {
@@ -48,10 +57,13 @@ describe('Filename sanitization & Unicode/Sinhala safety', () => {
     expect(sanitizeFilename('   ...trailing...   ')).toBe('trailing');
   });
 
-  it('guards Windows reserved device names', () => {
+  it('guards Windows reserved device names including multi-dot stems and strips BiDi overrides', () => {
     expect(sanitizeFilename('CON.mp4')).toBe('_CON.mp4');
+    expect(sanitizeFilename('CON.tar.gz')).toBe('_CON.tar.gz');
     expect(sanitizeFilename('nul')).toBe('_nul');
     expect(sanitizeFilename('LPT1.txt')).toBe('_LPT1.txt');
+    expect(sanitizeFilename('invoice_\u202Egpj.exe')).toBe('invoice_gpj.exe');
+    expect(sanitizeTitleForFilename('AC/DC - Thunderstruck (Official)', 'mp4')).toBe('AC - DC - Thunderstruck (Official).mp4');
   });
 
   it('clamps overly long paths safely while keeping extension', () => {
@@ -130,5 +142,26 @@ describe('URL validation, redaction & Native Messaging schema', () => {
         command: 'exec_shell',
       }).success,
     ).toBe(false);
+  });
+
+  it('infers source kind from URL pathname only, rejecting CRLF headers and normalizing empty idempotency keys', () => {
+    expect(inferSourceKindFromUrl('https://example.com/watch?v=123&thumb=poster.jpg')).toBe('media_website');
+    expect(inferSourceKindFromUrl('https://cdn.example.com/stream.m3u8?token=abc#section')).toBe('hls');
+    expect(inferSourceKindFromUrl('https://cdn.example.com/clip.mp4#t=10')).toBe('direct_media');
+
+    const badHeader = EnqueueDownloadRequestSchema.safeParse({
+      url: 'https://example.com/video.mp4',
+      headers: { referer: 'https://evil.com\r\nX-Injected: 1' },
+    });
+    expect(badHeader.success).toBe(false);
+
+    const emptyIdem = EnqueueDownloadRequestSchema.safeParse({
+      url: 'https://example.com/video.mp4',
+      idempotencyKey: '   ',
+    });
+    expect(emptyIdem.success).toBe(true);
+    if (emptyIdem.success) {
+      expect(emptyIdem.data.idempotencyKey).toBeUndefined();
+    }
   });
 });

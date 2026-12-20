@@ -19,6 +19,7 @@ interface ExtensionSettings {
   settingsVersion?: number;
   mediaDetectionEnabled: boolean;
   floatingButtonEnabled: boolean;
+  prefetchQualitiesEnabled: boolean;
   downloadInterceptionEnabled: boolean;
   interceptionMinSizeBytes: number;
   excludedSites: string[];
@@ -28,6 +29,7 @@ const DEFAULT_SETTINGS: ExtensionSettings = {
   settingsVersion: SETTINGS_VERSION,
   mediaDetectionEnabled: true,
   floatingButtonEnabled: true,
+  prefetchQualitiesEnabled: true,
   // External on-demand downloader by default: leave Chrome's built-in downloader untouched unless user opts in
   downloadInterceptionEnabled: false,
   interceptionMinSizeBytes: 0,
@@ -37,6 +39,62 @@ const DEFAULT_SETTINGS: ExtensionSettings = {
 let settingsLoaded = false;
 let cachedInterceptionEnabled = DEFAULT_SETTINGS.downloadInterceptionEnabled;
 const handledDownloadIds = new Set<number>();
+const tabMutationQueues = new Map<number, Promise<unknown>>();
+const tabGenerations = new Map<number, number>();
+const tabUrlNoHash = new Map<number, string>();
+const swAnalysisCache = new Map<string, { data: Record<string, unknown>; expiresAt: number }>();
+const swInFlightAnalyses = new Map<string, Promise<NativeHostResponse>>();
+const lastHostPrefetchAt = new Map<string, number>();
+let activeSwPrefetches = 0;
+let prefetchOfflineUntil = 0;
+
+function getCachedAnalysis(url: string): Record<string, unknown> | null {
+  const entry = swAnalysisCache.get(url);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    swAnalysisCache.delete(url);
+    return null;
+  }
+  swAnalysisCache.delete(url);
+  swAnalysisCache.set(url, entry);
+  return entry.data;
+}
+
+function storeCachedAnalysis(url: string, data: Record<string, unknown>): void {
+  if (data.skipped || data.unsupportedReason) return;
+  if (swAnalysisCache.size >= 80) {
+    const oldest = swAnalysisCache.keys().next().value;
+    if (oldest) swAnalysisCache.delete(oldest);
+  }
+  swAnalysisCache.set(url, { data, expiresAt: Date.now() + 8 * 60 * 1000 });
+}
+
+function stripUrlHash(rawUrl: string): string {
+  const idx = rawUrl.indexOf('#');
+  return idx >= 0 ? rawUrl.slice(0, idx) : rawUrl;
+}
+
+function getTabGeneration(tabId: number): number {
+  return tabGenerations.get(tabId) ?? 0;
+}
+
+function bumpTabGeneration(tabId: number): number {
+  const next = getTabGeneration(tabId) + 1;
+  tabGenerations.set(tabId, next);
+  return next;
+}
+
+function enqueueTabOp<T>(tabId: number, op: () => Promise<T>): Promise<T> {
+  const prev = tabMutationQueues.get(tabId) ?? Promise.resolve();
+  const next = prev.then(op, op);
+  const tracked = next.finally(() => {
+    if (tabMutationQueues.get(tabId) === tracked) {
+      tabMutationQueues.delete(tabId);
+    }
+  });
+  tabMutationQueues.set(tabId, tracked);
+  return next;
+}
 
 function tabStorageKey(tabId: number): string {
   return `nf_tab_media_${tabId}`;
@@ -53,7 +111,7 @@ async function getTabResources(tabId: number): Promise<DetectedResource[]> {
   }
 }
 
-async function setTabResources(tabId: number, items: DetectedResource[]): Promise<DetectedResource[]> {
+async function setTabResourcesInternal(tabId: number, items: DetectedResource[]): Promise<DetectedResource[]> {
   if (tabId < 0) return [];
   const merged = deduplicateResources(items).slice(0, 80);
   try {
@@ -67,18 +125,31 @@ async function setTabResources(tabId: number, items: DetectedResource[]): Promis
   return merged;
 }
 
-async function clearTabResources(tabId: number): Promise<void> {
-  if (tabId < 0) return;
-  try {
-    await chrome.storage.session.remove(tabStorageKey(tabId));
-    await chrome.action.setBadgeText({ tabId, text: '' });
-  } catch {}
+function clearTabResources(tabId: number): Promise<void> {
+  if (tabId < 0) return Promise.resolve();
+  bumpTabGeneration(tabId);
+  return enqueueTabOp(tabId, async () => {
+    try {
+      await chrome.storage.session.remove(tabStorageKey(tabId));
+      await chrome.action.setBadgeText({ tabId, text: '' });
+    } catch {}
+  });
 }
 
-async function recordTabResources(tabId: number, incoming: DetectedResource[]): Promise<DetectedResource[]> {
+function recordTabResources(
+  tabId: number,
+  incoming: DetectedResource[],
+  expectedGeneration?: number,
+): Promise<DetectedResource[]> {
   if (tabId < 0 || incoming.length === 0) return getTabResources(tabId);
-  const existing = await getTabResources(tabId);
-  return setTabResources(tabId, [...incoming, ...existing]);
+  const gen = expectedGeneration ?? getTabGeneration(tabId);
+  return enqueueTabOp(tabId, async () => {
+    if (getTabGeneration(tabId) !== gen) {
+      return getTabResources(tabId);
+    }
+    const existing = await getTabResources(tabId);
+    return setTabResourcesInternal(tabId, [...incoming, ...existing]);
+  });
 }
 
 async function getSettings(): Promise<ExtensionSettings> {
@@ -196,12 +267,43 @@ function sendNativeCommand(
   });
 }
 
+const DYNAMIC_CS_ID = 'nf-dynamic-content';
+
+async function syncDynamicContentScripts(): Promise<void> {
+  if (!STORE_COMPLIANT || !chrome.scripting?.registerContentScripts) return;
+  try {
+    const perms = await chrome.permissions.getAll();
+    const origins = (perms.origins ?? []).filter(
+      (o) => /^https?:\/\//i.test(o) && !o.startsWith('http://127.0.0.1/') && !o.startsWith('http://localhost/'),
+    );
+    try {
+      await chrome.scripting.unregisterContentScripts({ ids: [DYNAMIC_CS_ID] });
+    } catch {}
+    if (origins.length > 0) {
+      await chrome.scripting.registerContentScripts([
+        {
+          id: DYNAMIC_CS_ID,
+          matches: origins,
+          js: ['content-script.js'],
+          runAt: 'document_idle',
+          allFrames: true,
+        },
+      ]);
+    }
+  } catch {}
+}
+
 async function injectIntoOpenTabs(): Promise<void> {
   try {
+    const settings = await getSettings();
     const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
     for (const tab of tabs) {
       if (tab.id === undefined || tab.incognito || !tab.url) continue;
       if (STORE_COMPLIANT && isYouTubeHost(tab.url)) continue;
+      try {
+        const host = new URL(tab.url).hostname;
+        if (isSiteExcluded(host, settings.excludedSites)) continue;
+      } catch {}
       try {
         await chrome.scripting.executeScript({
           target: { tabId: tab.id, allFrames: true },
@@ -261,17 +363,36 @@ async function flashTabBadge(tabId: number | undefined, text: string, color: str
 chrome.runtime.onInstalled.addListener(() => {
   registerContextMenus();
   void getSettings();
+  void syncDynamicContentScripts();
   void injectIntoOpenTabs();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   registerContextMenus();
   void getSettings();
+  void syncDynamicContentScripts();
   void injectIntoOpenTabs();
 });
 
+if (chrome.permissions?.onAdded) {
+  chrome.permissions.onAdded.addListener(() => {
+    void (async () => {
+      await syncDynamicContentScripts();
+      await injectIntoOpenTabs();
+    })();
+  });
+}
+
+if (chrome.permissions?.onRemoved) {
+  chrome.permissions.onRemoved.addListener(() => {
+    void syncDynamicContentScripts();
+  });
+}
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  const referer = tab?.url && /^https?:\/\//i.test(tab.url) ? tab.url : undefined;
+  const referer =
+    (info.frameUrl && /^https?:\/\//i.test(info.frameUrl) ? info.frameUrl : undefined) ??
+    (tab?.url && /^https?:\/\//i.test(tab.url) ? tab.url : undefined);
   const userAgent = navigator.userAgent;
 
   if (info.menuItemId === 'nf-download-link' && info.linkUrl) {
@@ -283,13 +404,25 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     });
     await flashTabBadge(tab?.id, res.ok ? '✓' : '!', res.ok ? '#16A34A' : '#DC2626');
   } else if (info.menuItemId === 'nf-download-media' && info.srcUrl) {
-    if (STORE_COMPLIANT && isYouTubeHost(info.srcUrl)) return;
-    const targetUrl = /^https?:\/\//i.test(info.srcUrl) ? info.srcUrl : tab?.url;
+    const targetUrl = /^https?:\/\//i.test(info.srcUrl)
+      ? info.srcUrl
+      : (info.frameUrl && /^https?:\/\//i.test(info.frameUrl) ? info.frameUrl : tab?.url);
     if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return;
+    // Enforce CWS YouTube guard AFTER resolving blob: -> frameUrl/tab.url
+    if (
+      STORE_COMPLIANT &&
+      (isYouTubeHost(targetUrl) ||
+        (tab?.url && isYouTubeHost(tab.url)) ||
+        (info.frameUrl && isYouTubeHost(info.frameUrl)))
+    ) {
+      return;
+    }
+    const isAudio = info.mediaType === 'audio';
     const res = await sendNativeCommand('open_download_dialog', {
       url: targetUrl,
-      filename: extractFilenameFromUrl(targetUrl, tab?.title, 'mp4'),
-      qualityLabel: 'MP4 Video',
+      filename: extractFilenameFromUrl(targetUrl, tab?.title, isAudio ? 'mp3' : 'mp4'),
+      qualityLabel: isAudio ? 'Audio' : 'MP4 Video',
+      audioOnly: isAudio,
       headers: { referer, userAgent },
     });
     await flashTabBadge(tab?.id, res.ok ? '✓' : '!', res.ok ? '#16A34A' : '#DC2626');
@@ -306,8 +439,61 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     await flashTabBadge(tab?.id, res.ok ? '✓' : '!', res.ok ? '#16A34A' : '#DC2626');
   } else if (info.menuItemId === 'nf-download-selection' && tab?.id !== undefined) {
     try {
-      const resp = (await chrome.tabs.sendMessage(tab.id, { type: 'NF_GET_SELECTED_LINKS' })) as { urls?: string[] };
-      const eligible = (resp?.urls ?? []).filter((u) => /^https?:\/\//i.test(u) && (!STORE_COMPLIANT || !isYouTubeHost(u)));
+      const collected = new Set<string>();
+      // Query ALL frames via scripting so iframe selections and single-link selections work reliably
+      try {
+        const frameResults = await chrome.scripting.executeScript({
+          target: { tabId: tab.id, allFrames: true },
+          func: () => {
+            const win = window as unknown as { __nfGetSelectedLinks?: () => string[] };
+            if (typeof win.__nfGetSelectedLinks === 'function') {
+              return win.__nfGetSelectedLinks();
+            }
+            const sel = window.getSelection();
+            const urls: string[] = [];
+            if (sel && sel.rangeCount > 0) {
+              for (let i = 0; i < sel.rangeCount; i++) {
+                const range = sel.getRangeAt(i);
+                const anc =
+                  range.commonAncestorContainer instanceof Element
+                    ? range.commonAncestorContainer
+                    : range.commonAncestorContainer.parentElement;
+                const a = anc?.closest('a[href]');
+                if (a?.getAttribute('href')) {
+                  try {
+                    urls.push(new URL(a.getAttribute('href')!, window.location.href).toString());
+                  } catch {}
+                }
+                const div = document.createElement('div');
+                div.appendChild(range.cloneContents());
+                div.querySelectorAll('a[href]').forEach((el) => {
+                  const href = el.getAttribute('href');
+                  if (href) {
+                    try {
+                      urls.push(new URL(href, window.location.href).toString());
+                    } catch {}
+                  }
+                });
+              }
+            }
+            return urls;
+          },
+        });
+        for (const fr of frameResults) {
+          if (Array.isArray(fr.result)) {
+            for (const u of fr.result) {
+              if (typeof u === 'string') collected.add(u);
+            }
+          }
+        }
+      } catch {
+        const resp = (await chrome.tabs.sendMessage(tab.id, { type: 'NF_GET_SELECTED_LINKS' })) as { urls?: string[] };
+        for (const u of resp?.urls ?? []) collected.add(u);
+      }
+
+      const eligible = Array.from(collected).filter(
+        (u) => /^https?:\/\//i.test(u) && (!STORE_COMPLIANT || !isYouTubeHost(u)),
+      );
       if (eligible.length === 1) {
         const res = await sendNativeCommand('open_download_dialog', {
           url: eligible[0],
@@ -352,6 +538,11 @@ function parseTotalSizeFromHeaders(headers: chrome.webRequest.HttpHeader[] | und
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return undefined;
+    // Ignore CORS preflights, redirects (301/302/307), and error responses (403/404/5xx)
+    if (details.method !== 'GET' || details.statusCode < 200 || details.statusCode >= 300) {
+      return undefined;
+    }
+    const gen = getTabGeneration(details.tabId);
     void (async () => {
       try {
         const tab = await chrome.tabs.get(details.tabId);
@@ -377,22 +568,31 @@ chrome.webRequest.onHeadersReceived.addListener(
 
         const dispName = parseContentDispositionFilename(dispHeader);
         const defaultExt = classified.kind === 'video' ? 'mp4' : classified.kind === 'audio' ? 'mp3' : undefined;
+        const docUrl = (details as chrome.webRequest.OnHeadersReceivedDetails & { documentUrl?: string }).documentUrl;
+        const frameReferer =
+          (docUrl && /^https?:\/\//i.test(docUrl) ? docUrl : undefined) ??
+          (details.initiator && /^https?:\/\//i.test(details.initiator) ? details.initiator : undefined) ??
+          tab.url;
 
-        await recordTabResources(details.tabId, [
-          {
-            id: `net-${details.requestId}`,
-            url: details.url,
-            filename: dispName || extractFilenameFromUrl(details.url, tab.title, defaultExt),
-            kind: classified.kind,
-            mimeType: mimeHeader?.split(';')[0]?.trim(),
-            sizeBytes,
-            source: 'network',
-            referer: tab.url,
-            tabId: details.tabId,
-            frameId: details.frameId,
-            detectedAt: Date.now(),
-          },
-        ]);
+        await recordTabResources(
+          details.tabId,
+          [
+            {
+              id: `net-${details.requestId}`,
+              url: details.url,
+              filename: dispName || extractFilenameFromUrl(details.url, tab.title, defaultExt),
+              kind: classified.kind,
+              mimeType: mimeHeader?.split(';')[0]?.trim(),
+              sizeBytes,
+              source: 'network',
+              referer: frameReferer,
+              tabId: details.tabId,
+              frameId: details.frameId,
+              detectedAt: Date.now(),
+            },
+          ],
+          gen,
+        );
       } catch {}
     })();
     return undefined;
@@ -402,23 +602,60 @@ chrome.webRequest.onHeadersReceived.addListener(
 );
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  tabUrlNoHash.delete(tabId);
+  tabGenerations.delete(tabId);
   void clearTabResources(tabId);
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url) {
+    const prevNoHash = tabUrlNoHash.get(tabId);
+    const nextNoHash = stripUrlHash(changeInfo.url);
+    if (prevNoHash === nextNoHash) {
+      // Pure #hash anchor jump — do NOT wipe detected media
+      return;
+    }
+    tabUrlNoHash.set(tabId, nextNoHash);
     void (async () => {
       await clearTabResources(tabId);
+      const settings = await getSettings();
+      try {
+        const host = new URL(changeInfo.url!).hostname;
+        if (isSiteExcluded(host, settings.excludedSites)) return;
+      } catch {}
       const pageRes = detectKnownVideoPage(changeInfo.url!, tab.title, STORE_COMPLIANT);
       if (pageRes) {
         await recordTabResources(tabId, [{ ...pageRes, tabId }]);
       }
     })();
+  } else if (changeInfo.status === 'loading' && tab.url && !changeInfo.url) {
+    // Same-URL page reload (F5) -> clear stale signed/expiring streams
+    const nextNoHash = stripUrlHash(tab.url);
+    tabUrlNoHash.set(tabId, nextNoHash);
+    void (async () => {
+      await clearTabResources(tabId);
+      const settings = await getSettings();
+      try {
+        const host = new URL(tab.url!).hostname;
+        if (isSiteExcluded(host, settings.excludedSites)) return;
+      } catch {}
+      const pageRes = detectKnownVideoPage(tab.url!, tab.title, STORE_COMPLIANT);
+      if (pageRes) {
+        await recordTabResources(tabId, [{ ...pageRes, tabId }]);
+      }
+    })();
   } else if (changeInfo.title && tab.url) {
-    const pageRes = detectKnownVideoPage(tab.url, changeInfo.title, STORE_COMPLIANT);
-    if (pageRes) {
-      void recordTabResources(tabId, [{ ...pageRes, tabId }]);
-    }
+    void (async () => {
+      const settings = await getSettings();
+      try {
+        const host = new URL(tab.url!).hostname;
+        if (isSiteExcluded(host, settings.excludedSites)) return;
+      } catch {}
+      const pageRes = detectKnownVideoPage(tab.url!, changeInfo.title, STORE_COMPLIANT);
+      if (pageRes) {
+        await recordTabResources(tabId, [{ ...pageRes, tabId }]);
+      }
+    })();
   }
 });
 
@@ -434,6 +671,16 @@ async function scanTabNow(tabId: number): Promise<DetectedResource[]> {
     return getTabResources(tabId);
   }
 
+  const settings = await getSettings();
+  try {
+    const host = new URL(tab.url).hostname;
+    if (isSiteExcluded(host, settings.excludedSites)) {
+      await clearTabResources(tabId);
+      return [];
+    }
+  } catch {}
+
+  const gen = getTabGeneration(tabId);
   const collected: DetectedResource[] = [];
 
   const knownPage = detectKnownVideoPage(tab.url, tab.title, STORE_COMPLIANT);
@@ -449,24 +696,47 @@ async function scanTabNow(tabId: number): Promise<DetectedResource[]> {
       });
     } catch {}
 
+    // Collect media from EVERY frame (top frame + embedded video iframes) without multi-frame sendMessage race
     try {
-      const resp = (await chrome.tabs.sendMessage(tabId, { type: 'NF_RESCAN_PAGE' })) as
-        | { ok?: boolean; resources?: DetectedResource[] }
-        | undefined;
-      if (resp?.resources) {
-        for (const r of resp.resources) {
-          collected.push({ ...r, tabId });
+      const frameResults = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: () => {
+          const win = window as unknown as { __nfCollectMedia?: () => DetectedResource[] };
+          return typeof win.__nfCollectMedia === 'function' ? win.__nfCollectMedia() : [];
+        },
+      });
+      for (const fr of frameResults) {
+        if (Array.isArray(fr.result)) {
+          for (const r of fr.result as DetectedResource[]) {
+            collected.push({ ...r, tabId, frameId: fr.frameId });
+          }
         }
       }
-      await new Promise((resolve) => setTimeout(resolve, 120));
-    } catch {}
+    } catch {
+      try {
+        const resp = (await chrome.tabs.sendMessage(tabId, { type: 'NF_RESCAN_PAGE' })) as
+          | { ok?: boolean; resources?: DetectedResource[] }
+          | undefined;
+        if (resp?.resources) {
+          for (const r of resp.resources) {
+            collected.push({ ...r, tabId });
+          }
+        }
+      } catch {}
+    }
   }
 
   if (collected.length > 0) {
-    return recordTabResources(tabId, collected);
+    return recordTabResources(tabId, collected, gen);
   }
   return getTabResources(tabId);
 }
+
+const SKIP_HANDOVER_MIMES = new Set([
+  'application/x-chrome-extension',
+  'application/x-xpinstall',
+  'application/crx',
+]);
 
 // --- Optional Opt-In Browser Download Handover (OFF by default; NovaFetch runs as an external downloader) ---
 chrome.downloads.onCreated.addListener((item) => {
@@ -476,7 +746,8 @@ chrome.downloads.onCreated.addListener((item) => {
   handledDownloadIds.add(item.id);
   setTimeout(() => handledDownloadIds.delete(item.id), 30000);
 
-  if (item.incognito || item.byExtensionId) return;
+  if (item.incognito || item.byExtensionId || item.state === 'complete') return;
+  if (item.mime && SKIP_HANDOVER_MIMES.has(item.mime.toLowerCase())) return;
   const targetUrl = item.finalUrl || item.url;
   if (!targetUrl || !/^(https?|ftp):\/\//i.test(targetUrl)) return;
   if (STORE_COMPLIANT && isYouTubeHost(targetUrl)) return;
@@ -504,12 +775,25 @@ chrome.downloads.onCreated.addListener((item) => {
       return;
     }
 
+    // Re-query download item to get fresh state, filename, and totalBytes
+    let freshItem = item;
+    try {
+      const [found] = await chrome.downloads.search({ id: item.id });
+      if (found) freshItem = found;
+    } catch {}
+
+    // Never hijack or delete a download that already finished before SW woke up
+    if (freshItem.state === 'complete' || freshItem.state === 'interrupted') {
+      return;
+    }
+
     if (!paused) {
       paused = await chrome.downloads.pause(item.id).then(() => true).catch(() => false);
     }
 
+    const effectiveUrl = freshItem.finalUrl || freshItem.url || targetUrl;
     try {
-      const host = new URL(targetUrl).hostname;
+      const host = new URL(effectiveUrl).hostname;
       if (isSiteExcluded(host, settings.excludedSites)) {
         await shouldResumeAndSkip();
         return;
@@ -519,39 +803,46 @@ chrome.downloads.onCreated.addListener((item) => {
       return;
     }
 
-    if (settings.interceptionMinSizeBytes > 0 && item.totalBytes > 0 && item.totalBytes < settings.interceptionMinSizeBytes) {
+    if (
+      settings.interceptionMinSizeBytes > 0 &&
+      freshItem.totalBytes > 0 &&
+      freshItem.totalBytes < settings.interceptionMinSizeBytes
+    ) {
       await shouldResumeAndSkip();
       return;
     }
 
-    const baseName = item.filename ? item.filename.split(/[/\\]/).pop() : undefined;
+    const baseName = freshItem.filename ? freshItem.filename.split(/[/\\]/).pop() : undefined;
+    // Durably enqueue and verify source handling in NovaFetch BEFORE cancelling Chrome's download
     const resp = await sendNativeCommand(
-      'open_download_dialog',
+      'enqueue_download',
       {
-        url: targetUrl,
-        filename: baseName || extractFilenameFromUrl(targetUrl),
-        fileSizeBytes: item.totalBytes > 0 ? item.totalBytes : undefined,
+        url: effectiveUrl,
+        filename: baseName || extractFilenameFromUrl(effectiveUrl),
+        engine: 'auto',
+        startImmediately: true,
+        deferAnalysis: false,
+        showPopup: true,
         headers: {
-          referer: item.referrer || undefined,
+          referer: freshItem.referrer || undefined,
           userAgent: navigator.userAgent,
         },
       },
-      `chrome-handover-${item.id}-${Date.now()}`,
-      12000,
+      `chrome-handover-${item.id}`,
+      15000,
     );
 
     if (resp.ok && resp.data?.accepted === true) {
       try {
-        const [fresh] = await chrome.downloads.search({ id: item.id });
-        if (fresh?.state === 'complete') {
-          await chrome.downloads.removeFile(item.id).catch(() => {});
-        } else {
+        const [latest] = await chrome.downloads.search({ id: item.id });
+        // Only cancel an in-progress download; never delete an already-completed user file
+        if (latest && latest.state === 'in_progress') {
           await chrome.downloads.cancel(item.id).catch(() => {});
+          await chrome.downloads.erase({ id: item.id }).catch(() => {});
         }
-        await chrome.downloads.erase({ id: item.id }).catch(() => {});
       } catch {}
     } else {
-      // Desktop offline or rejected -> safely resume Chrome's built-in download
+      // Desktop offline, auth-required, or rejected -> safely resume Chrome's built-in download
       await shouldResumeAndSkip();
     }
   })();
@@ -568,6 +859,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (tabId === undefined || sender.tab?.incognito) {
             sendResponse({ ok: true });
             return;
+          }
+          const gen = getTabGeneration(tabId);
+          const settings = await getSettings();
+          if (!settings.mediaDetectionEnabled) {
+            sendResponse({ ok: true, resources: [] });
+            return;
+          }
+          if (sender.tab?.url) {
+            try {
+              const host = new URL(sender.tab.url).hostname;
+              if (isSiteExcluded(host, settings.excludedSites)) {
+                sendResponse({ ok: true, resources: [] });
+                return;
+              }
+            } catch {}
           }
           const items = (msg.resources as DetectedResource[] | undefined) ?? [];
           const accepted: DetectedResource[] = [];
@@ -591,7 +897,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               });
             }
           }
-          const resources = await recordTabResources(tabId, accepted);
+          const resources = await recordTabResources(tabId, accepted, gen);
           sendResponse({ ok: true, resources });
           return;
         }
@@ -624,7 +930,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'OPEN_DESKTOP': {
-          const res = await sendNativeCommand('open_app', undefined, undefined, 8000);
+          const res = await sendNativeCommand('open_app', undefined, undefined, 14000);
           sendResponse(res);
           return;
         }
@@ -638,7 +944,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             });
             return;
           }
-          const res = await sendNativeCommand(
+          const cached = getCachedAnalysis(url);
+          if (cached) {
+            sendResponse({ protocolVersion: 1, requestId: 'sw-cache', ok: true, data: cached });
+            return;
+          }
+          const existing = swInFlightAnalyses.get(url);
+          if (existing) {
+            const joined = await existing;
+            if (joined.ok && joined.data && !joined.data.skipped) {
+              sendResponse(joined);
+              return;
+            }
+          }
+          const pending = sendNativeCommand(
             'analyze_url',
             {
               url,
@@ -649,8 +968,91 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             },
             undefined,
             30000,
-          );
+          ).finally(() => {
+            if (swInFlightAnalyses.get(url) === pending) {
+              swInFlightAnalyses.delete(url);
+            }
+          });
+          swInFlightAnalyses.set(url, pending);
+          const res = await pending;
+          if (res.ok && res.data) {
+            prefetchOfflineUntil = 0;
+            storeCachedAnalysis(url, res.data);
+          }
           sendResponse(res);
+          return;
+        }
+
+        case 'PREFETCH_MEDIA': {
+          const url = String(msg.url ?? '');
+          const settings = await getSettings();
+          if (!settings.prefetchQualitiesEnabled || !url || !/^https?:\/\//i.test(url)) {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+          if (STORE_COMPLIANT && isYouTubeHost(url)) {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+          const cached = getCachedAnalysis(url);
+          if (cached) {
+            sendResponse({ ok: true, data: cached, cached: true });
+            return;
+          }
+          if (swInFlightAnalyses.has(url)) {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+          const now = Date.now();
+          if (now < prefetchOfflineUntil || activeSwPrefetches >= 1) {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+          let host = '';
+          try {
+            host = new URL(url).hostname.toLowerCase();
+          } catch {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+          if (now - (lastHostPrefetchAt.get(host) ?? 0) < 2500) {
+            sendResponse({ ok: false, skipped: true });
+            return;
+          }
+
+          activeSwPrefetches += 1;
+          lastHostPrefetchAt.set(host, now);
+          const pending = sendNativeCommand(
+            'analyze_url',
+            {
+              url,
+              prefetch: true,
+              headers: {
+                referer: msg.referer ? String(msg.referer) : undefined,
+                userAgent: navigator.userAgent,
+              },
+            },
+            undefined,
+            25000,
+          ).finally(() => {
+            activeSwPrefetches = Math.max(0, activeSwPrefetches - 1);
+            if (swInFlightAnalyses.get(url) === pending) {
+              swInFlightAnalyses.delete(url);
+            }
+          });
+          swInFlightAnalyses.set(url, pending);
+
+          const res = await pending;
+          if (res.ok && res.data && !res.data.skipped) {
+            prefetchOfflineUntil = 0;
+            storeCachedAnalysis(url, res.data);
+            sendResponse({ ok: true, data: res.data });
+            return;
+          }
+          if (!res.ok && (res.error?.code === 'DESKTOP_OFFLINE' || res.error?.code === 'NATIVE_HOST_ERROR')) {
+            prefetchOfflineUntil = Date.now() + 45_000;
+          }
+          sendResponse({ ok: false, skipped: true });
           return;
         }
 
@@ -663,6 +1065,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             });
             return;
           }
+          const clickKey = typeof msg.idempotencyKey === 'string' ? msg.idempotencyKey : undefined;
           const res = await sendNativeCommand(
             'open_download_dialog',
             {
@@ -680,7 +1083,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 userAgent: navigator.userAgent,
               },
             },
-            undefined,
+            clickKey,
             15000,
           );
           sendResponse(res);
@@ -775,12 +1178,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'TOGGLE_SITE_EXCLUSION': {
           const host = String(msg.host ?? '').trim().toLowerCase().replace(/^www\./, '');
+          if (!host || !host.includes('.')) {
+            sendResponse({ ok: false, error: { code: 'INVALID_HOST', message: 'Invalid website hostname' } });
+            return;
+          }
           const cur = await getSettings();
           const exists = cur.excludedSites.includes(host);
           const nextList = exists
             ? cur.excludedSites.filter((h) => h !== host)
             : [...cur.excludedSites, host];
           const updated = await saveSettings({ excludedSites: nextList });
+          if (!exists) {
+            // Clear detected resources for tabs matching the newly excluded site
+            try {
+              const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
+              for (const t of tabs) {
+                if (t.id !== undefined && t.url) {
+                  try {
+                    const th = new URL(t.url).hostname;
+                    if (isSiteExcluded(th, [host])) {
+                      await clearTabResources(t.id);
+                    }
+                  } catch {}
+                }
+              }
+            } catch {}
+          }
           sendResponse({ ok: true, excluded: !exists, settings: updated });
           return;
         }

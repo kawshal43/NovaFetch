@@ -14,7 +14,7 @@ All bundled external engines (`aria2c`, `yt-dlp`, `deno`, `ffmpeg`, `ffprobe`) a
 | **Deno** (`deno.exe`) | deno 2.9.9 (stable, release, x86_64-pc-windows-msvc) | MIT | https://github.com/denoland/deno/releases/tag/v2.9.9 | `0c4af03c7512cd49fb3133539a75d4df13359ea4dc60fbf0029c8303ec061b88` |
 | **FFmpeg** (`ffmpeg.exe`) | ffmpeg version n9.1-54-gc04ebf51dc-20261217 Copyright (c) 2000-2026 the FFmpeg developers | GPL-3.0-or-later (BtbN win64-gpl static build) | https://github.com/BtbN/FFmpeg-Builds & https://ffmpeg.org/download.html | `2fe2e532556cdcabb2dc5754eed3021ccee0e30cefbf26b94db13dfd8553cd53` |
 | **FFprobe** (`ffprobe.exe`) | ffprobe version n9.1-54-gc04ebf51dc-20261217 Copyright (c) 2007-2026 the FFmpeg developers | GPL-3.0-or-later (BtbN win64-gpl static build) | https://github.com/BtbN/FFmpeg-Builds & https://ffmpeg.org/download.html | `df48b6d5ada08dc3734cb3c66d5bc205783a8883ee3cf6e6b9c0f595c562bbed` |
-| **NovaFetch Native Host** (`novafetch-native-host.exe`) | 1.0.0 | MIT (Rust `serde` MIT/Apache-2.0, `serde_json` MIT/Apache-2.0) | Included in project source (`apps/native-host`) | `68a3c9e3a62669d493bab913cbe88234a6c7289d72024d5d13bed83f8908064b` |
+| **NovaFetch Native Host** (`novafetch-native-host.exe`) | 1.0.0 | MIT (Rust `serde` MIT/Apache-2.0, `serde_json` MIT/Apache-2.0) | Included in project source (`apps/native-host`) | `9b185d7031c776566d01637a4c1e5ec0e1ab04295b68696fd366c58e11194110` |
 
 ## 2. Core Application Runtime & UI Dependencies
 

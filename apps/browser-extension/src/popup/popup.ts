@@ -18,6 +18,7 @@ const elBtnRescan = document.getElementById('btn-rescan') as HTMLButtonElement;
 const elPermBanner = document.getElementById('permission-banner')!;
 const elPolicyBanner = document.getElementById('policy-banner')!;
 const elChkFloating = document.getElementById('chk-floating') as HTMLInputElement;
+const elChkPrefetch = document.getElementById('chk-prefetch') as HTMLInputElement;
 const elChkHandover = document.getElementById('chk-handover') as HTMLInputElement;
 const elBtnExclude = document.getElementById('btn-exclude-site') as HTMLButtonElement;
 
@@ -72,7 +73,8 @@ function renderList(container: HTMLElement, items: DetectedResource[], emptyText
             qualityLabel: item.kind === 'video' || item.kind === 'stream' ? 'Auto MP4' : item.kind.toUpperCase(),
             audioOnly: item.kind === 'audio',
             fileSizeBytes: item.sizeBytes,
-            referer: currentTabUrl,
+            referer: item.referer || currentTabUrl,
+            idempotencyKey: `popup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           })) as { ok?: boolean; error?: { message?: string } } | undefined;
           btn.textContent = resp?.ok ? 'Opened ✓' : 'Failed';
           if (!resp?.ok && resp?.error?.message) {
@@ -154,10 +156,10 @@ async function initPopup(): Promise<void> {
     currentTabUrl = tab.url ?? '';
     try {
       const parsed = new URL(currentTabUrl);
-      currentHost = parsed.hostname;
-      elSite.textContent = currentHost;
-
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        currentHost = parsed.hostname;
+        elSite.textContent = currentHost;
+        elBtnExclude.disabled = false;
         const hasAll = await chrome.permissions.contains({ origins: ['http://*/*', 'https://*/*'] });
         const hasOrigin = hasAll || (await chrome.permissions.contains({ origins: [`${parsed.origin}/*`] }));
         if (!hasOrigin) {
@@ -165,19 +167,35 @@ async function initPopup(): Promise<void> {
         } else {
           elPermBanner.classList.add('nf-hidden');
         }
+      } else {
+        currentHost = '';
+        elSite.textContent = 'Browser internal page';
+        elBtnExclude.disabled = true;
       }
     } catch {
+      currentHost = '';
       elSite.textContent = 'Browser internal page';
+      elBtnExclude.disabled = true;
     }
+  } else {
+    elBtnExclude.disabled = true;
   }
 
   try {
     const resp = (await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' })) as
-      | { settings?: { floatingButtonEnabled: boolean; downloadInterceptionEnabled: boolean; excludedSites: string[] } }
+      | {
+          settings?: {
+            floatingButtonEnabled: boolean;
+            prefetchQualitiesEnabled?: boolean;
+            downloadInterceptionEnabled: boolean;
+            excludedSites: string[];
+          };
+        }
       | undefined;
     const s = resp?.settings;
     if (s) {
       elChkFloating.checked = s.floatingButtonEnabled;
+      elChkPrefetch.checked = s.prefetchQualitiesEnabled !== false;
       elChkHandover.checked = s.downloadInterceptionEnabled;
       const cleanHost = currentHost.replace(/^www\./, '').toLowerCase();
       elBtnExclude.textContent = s.excludedSites.includes(cleanHost) ? 'Re-enable site' : 'Exclude site';
@@ -254,6 +272,13 @@ elChkFloating.addEventListener('change', () => {
   });
 });
 
+elChkPrefetch.addEventListener('change', () => {
+  void chrome.runtime.sendMessage({
+    type: 'UPDATE_SETTINGS',
+    patch: { prefetchQualitiesEnabled: elChkPrefetch.checked },
+  });
+});
+
 elChkHandover.addEventListener('change', () => {
   void chrome.runtime.sendMessage({
     type: 'UPDATE_SETTINGS',
@@ -269,6 +294,7 @@ elBtnExclude.addEventListener('click', () => {
       host: currentHost,
     })) as { excluded?: boolean } | undefined;
     elBtnExclude.textContent = resp?.excluded ? 'Re-enable site' : 'Exclude site';
+    await scanAndRefreshTabMedia();
   })();
 });
 

@@ -352,13 +352,25 @@ async function provisionDenoWin() {
 async function provisionFfmpegWin() {
   console.log('[4/4] Provisioning FFmpeg + FFprobe (BtbN official win64-gpl static)...');
   const release = await fetchJson('https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest');
+  // Match both '-latest-' aliases and daily commit-stamped static GPL builds (excluding -shared)
   const gplStaticAssets = release.assets.filter(
-    (a) => /^ffmpeg-n\d+\.\d+-latest-win64-gpl-\d+\.\d+\.zip$/i.test(a.name),
+    (a) => /^ffmpeg-n\d+\.\d+.*-win64-gpl-\d+\.\d+\.zip$/i.test(a.name) && !/shared/i.test(a.name),
   );
-  gplStaticAssets.sort((a, b) => b.name.localeCompare(a.name));
+  const parseFfmpegVer = (name) => {
+    const m = name.match(/ffmpeg-n(\d+)\.(\d+)/i);
+    return m ? [Number(m[1]), Number(m[2])] : [0, 0];
+  };
+  gplStaticAssets.sort((a, b) => {
+    const [amaj, amin] = parseFfmpegVer(a.name);
+    const [bmaj, bmin] = parseFfmpegVer(b.name);
+    if (bmaj !== amaj) return bmaj - amaj;
+    if (bmin !== amin) return bmin - amin;
+    return b.name.localeCompare(a.name);
+  });
   const zipAsset =
     gplStaticAssets[0] ??
-    release.assets.find((a) => a.name === 'ffmpeg-master-latest-win64-gpl.zip');
+    release.assets.find((a) => a.name === 'ffmpeg-master-latest-win64-gpl.zip') ??
+    release.assets.find((a) => /^ffmpeg-.*-win64-gpl\.zip$/i.test(a.name) && !/shared/i.test(a.name));
   const sumAsset = release.assets.find((a) => a.name === 'checksums.sha256');
   if (!zipAsset) throw new Error('No BtbN win64-gpl static zip found in latest release');
 
@@ -470,7 +482,8 @@ async function provisionAria2Mac() {
       binary: 'aria2c',
       version: probeVersion(destBin, ['--version']),
       releaseTag: release.tag_name,
-      sha256: actualSha,
+      sha256: sha256File(destBin),
+      upstreamSha256: actualSha,
       downloadUrl: binAsset.browser_download_url,
       sourceUrl: release.html_url,
       license: 'GPL-2.0-or-later WITH OpenSSL-exception',

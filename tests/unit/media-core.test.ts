@@ -3,7 +3,9 @@ import {
   BUILTIN_MEDIA_PRESETS,
   CONTAINER_COMPATIBILITY_MATRIX,
   buildFfmpegArgs,
+  buildStandardH264Mp4Options,
   canRemuxLosslessly,
+  inspectStandardH264Mp4Compliance,
   validateConversionOptions,
 } from '@novafetch/media-core';
 import type { ConversionOptions, HardwareProbeReport, MediaProbeResult } from '@novafetch/shared';
@@ -169,5 +171,182 @@ describe('Media compatibility matrix & presets', () => {
     expect(args).toContain('-q:v');
     expect(args).toContain('-tag:v');
     expect(args).toContain('hvc1');
+  });
+
+  it('detects H.264/AAC/yuv420p 8-bit MP4 compliance and flags VP9/AV1/10-bit/Opus for standardization', () => {
+    const ok = inspectStandardH264Mp4Compliance(sampleProbe, 'C:\\clip.mp4');
+    expect(ok.isCompliant).toBe(true);
+    expect(ok.needsVideoEncode).toBe(false);
+    expect(ok.needsAudioEncode).toBe(false);
+
+    const vp9TenBitProbe: MediaProbeResult = {
+      ...sampleProbe,
+      filePath: 'C:\\clip.webm',
+      formatName: 'matroska,webm',
+      videoStream: { index: 0, codecType: 'video', codecName: 'vp9', width: 1920, height: 1080, fps: 60, pixFmt: 'yuv420p10le' },
+      audioStream: { index: 1, codecType: 'audio', codecName: 'opus', sampleRate: 48000, channels: 2 },
+    };
+    const bad = inspectStandardH264Mp4Compliance(vp9TenBitProbe, 'C:\\clip.webm');
+    expect(bad.isCompliant).toBe(false);
+    expect(bad.needsVideoEncode).toBe(true);
+    expect(bad.needsAudioEncode).toBe(true);
+    expect(bad.needsContainerRemux).toBe(true);
+
+    const opts = buildStandardH264Mp4Options({
+      compliance: bad,
+      hardwareAccel: 'auto',
+      allowCpuFallback: true,
+      outputDir: 'C:\\out',
+    });
+    expect(opts.outputFormat).toBe('mp4');
+    expect(opts.videoCodec).toBe('h264');
+    expect(opts.audioCodec).toBe('aac');
+    expect(opts.fps).toBe('original');
+
+    const args = buildFfmpegArgs({
+      inputPath: 'C:\\clip.webm',
+      tempOutputPath: 'C:\\out\\clip.mp4',
+      options: opts,
+      probe: vp9TenBitProbe,
+      videoEncoder: 'libx264',
+      hardwareAccelerated: false,
+      audioEncoder: 'aac',
+    });
+    expect(args).toContain('-pix_fmt');
+    expect(args).toContain('yuv420p');
+    expect(args).toContain('-tag:v');
+    expect(args).toContain('avc1');
+    expect(args).toContain('-fps_mode');
+    expect(args).toContain('passthrough');
+
+    // H.264 8-bit video with Opus audio only needs audio AAC encode + lossless video copy
+    const h264OpusProbe: MediaProbeResult = {
+      ...sampleProbe,
+      audioStream: { index: 1, codecType: 'audio', codecName: 'opus', sampleRate: 48000, channels: 2 },
+    };
+    const audioOnlyFix = inspectStandardH264Mp4Compliance(h264OpusProbe, 'C:\\clip.mp4');
+    expect(audioOnlyFix.isCompliant).toBe(false);
+    expect(audioOnlyFix.needsVideoEncode).toBe(false);
+    expect(audioOnlyFix.needsAudioEncode).toBe(true);
+    const copyOpts = buildStandardH264Mp4Options({
+      compliance: audioOnlyFix,
+      hardwareAccel: 'auto',
+      allowCpuFallback: true,
+      outputDir: 'C:\\out',
+    });
+    expect(copyOpts.videoCodec).toBe('copy');
+    expect(copyOpts.audioCodec).toBe('aac');
+  });
+
+  it('enforces stricter container/subtitle compatibility and accurate encoder flags', () => {
+    // M4A rejects FLAC; MXF rejects embedded subtitles
+    const badM4a = validateConversionOptions({
+      mode: 'custom',
+      outputFormat: 'm4a',
+      audioCodec: 'flac',
+      hardwareAccel: 'software',
+      allowCpuFallback: true,
+      keepOriginal: true,
+    }, sampleProbe, fakeHwReport);
+    expect(badM4a.valid).toBe(false);
+
+    const badMxfSubs = validateConversionOptions({
+      mode: 'custom',
+      outputFormat: 'mxf',
+      videoCodec: 'mpeg2',
+      audioCodec: 'pcm_s24le',
+      sampleRate: 48000,
+      subtitleMode: 'embed',
+      hardwareAccel: 'software',
+      allowCpuFallback: true,
+      keepOriginal: true,
+    }, sampleProbe, fakeHwReport);
+    expect(badMxfSubs.valid).toBe(false);
+    expect(badMxfSubs.issues.some((i) => i.code === 'SUBTITLES_UNSUPPORTED')).toBe(true);
+
+    // MP4 + AAC with bitDepth=24 should NOT trigger lossy-to-24bit-PCM warning
+    const mp4Aac = validateConversionOptions({
+      mode: 'custom',
+      outputFormat: 'mp4',
+      videoCodec: 'h264',
+      audioCodec: 'aac',
+      bitDepth: 24,
+      hardwareAccel: 'software',
+      allowCpuFallback: true,
+      keepOriginal: true,
+    }, sampleProbe, fakeHwReport);
+    expect(mp4Aac.valid).toBe(true);
+    expect(mp4Aac.issues.some((i) => i.code === 'AUDIO_UPSAMPLE_NOTICE')).toBe(false);
+
+    // Universal hvc1 tag for libx265 on MP4, nv12 for QSV, webvtt for WebM subtitles, non-zero VP8 bitrate
+    const hevcArgs = buildFfmpegArgs({
+      inputPath: 'C:\\in.mp4',
+      tempOutputPath: 'C:\\out.mp4',
+      options: {
+        mode: 'custom',
+        outputFormat: 'mp4',
+        videoCodec: 'hevc',
+        audioCodec: 'aac',
+        hardwareAccel: 'software',
+        allowCpuFallback: true,
+        keepOriginal: true,
+      },
+      probe: sampleProbe,
+      videoEncoder: 'libx265',
+      hardwareAccelerated: false,
+      audioEncoder: 'aac',
+    });
+    expect(hevcArgs).toContain('-tag:v');
+    expect(hevcArgs).toContain('hvc1');
+
+    const qsvArgs = buildFfmpegArgs({
+      inputPath: 'C:\\in.mp4',
+      tempOutputPath: 'C:\\out.mp4',
+      options: {
+        mode: 'custom',
+        outputFormat: 'mp4',
+        videoCodec: 'h264',
+        audioCodec: 'aac',
+        hardwareAccel: 'hardware',
+        allowCpuFallback: true,
+        keepOriginal: true,
+      },
+      probe: sampleProbe,
+      videoEncoder: 'h264_qsv',
+      hardwareAccelerated: true,
+      audioEncoder: 'aac',
+    });
+    expect(qsvArgs).toContain('-pix_fmt');
+    expect(qsvArgs).toContain('nv12');
+
+    const subbedProbe: MediaProbeResult = {
+      ...sampleProbe,
+      streams: [
+        ...sampleProbe.streams,
+        { index: 2, codecType: 'subtitle', codecName: 'subrip', language: 'eng' },
+      ],
+    };
+    const webmArgs = buildFfmpegArgs({
+      inputPath: 'C:\\in.mkv',
+      tempOutputPath: 'C:\\out.webm',
+      options: {
+        mode: 'custom',
+        outputFormat: 'webm',
+        videoCodec: 'vp8',
+        audioCodec: 'opus',
+        subtitleMode: 'embed',
+        hardwareAccel: 'software',
+        allowCpuFallback: true,
+        keepOriginal: true,
+      },
+      probe: subbedProbe,
+      videoEncoder: 'libvpx',
+      hardwareAccelerated: false,
+      audioEncoder: 'libopus',
+    });
+    expect(webmArgs).toContain('webvtt');
+    const bvIndex = webmArgs.indexOf('-b:v');
+    expect(bvIndex).toBeGreaterThan(-1);
+    expect(webmArgs[bvIndex + 1]).not.toBe('0');
   });
 });

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, type IpcMainInvokeEvent, shell } from 'electron';
 import { z } from 'zod';
 import {
@@ -31,6 +32,7 @@ import {
 import type { DownloadPopupManager } from './download-popup-manager.js';
 import type { RotatingLogger } from './logger.js';
 import {
+  getDefaultNativeManifestDir,
   getNativeMessagingRegistrationStatus,
   registerNativeMessagingHost,
   unregisterNativeMessagingHost,
@@ -48,15 +50,39 @@ export interface IpcContext {
   logger: RotatingLogger;
   userDataDir: string;
   resourceRoot: string;
+  prodHtmlPath: string;
   isPortable: boolean;
   allowedDevOrigin: string | null;
   getAllowedExtensionIds: () => string[];
+  saveCustomExtensionIds: (ids: string[]) => void;
+  onClipboardWritten?: (text: string) => void;
+  consumePendingAction?: () => string | null;
 }
 
-function assertAuthorizedSender(event: IpcMainInvokeEvent, allowedDevOrigin: string | null): void {
+function assertAuthorizedSender(
+  event: IpcMainInvokeEvent,
+  allowedDevOrigin: string | null,
+  prodHtmlPath: string,
+): void {
   const frameUrl = event.senderFrame?.url ?? '';
-  if (frameUrl.startsWith('file://')) return;
-  if (allowedDevOrigin && frameUrl.startsWith(allowedDevOrigin)) return;
+  try {
+    const parsed = new URL(frameUrl);
+    if (allowedDevOrigin) {
+      const expectedOrigin = new URL(allowedDevOrigin).origin;
+      if (parsed.origin === expectedOrigin) return;
+    }
+    if (parsed.protocol === 'file:') {
+      const senderPath = path.resolve(fileURLToPath(parsed));
+      const expectedPath = path.resolve(prodHtmlPath);
+      const matches =
+        process.platform === 'win32'
+          ? senderPath.toLowerCase() === expectedPath.toLowerCase()
+          : senderPath === expectedPath;
+      if (matches) return;
+    }
+  } catch {
+    // Fall through to rejection
+  }
   throw new Error(`Unauthorized IPC sender origin blocked: ${frameUrl}`);
 }
 
@@ -66,7 +92,7 @@ function handleSecure<T>(
   handler: (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<T> | T,
 ): void {
   ipcMain.handle(channel, async (event, ...args) => {
-    assertAuthorizedSender(event, ctx.allowedDevOrigin);
+    assertAuthorizedSender(event, ctx.allowedDevOrigin, ctx.prodHtmlPath);
     try {
       return await handler(event, ...args);
     } catch (err) {
@@ -210,9 +236,13 @@ export function registerIpcHandlers(ctx: IpcContext): void {
   });
 
   handleSecure('app:writeClipboard', ctx, (_ev, text) => {
-    clipboard.writeText(z.string().max(8192).parse(text));
+    const safe = z.string().max(8192).parse(text);
+    ctx.onClipboardWritten?.(safe);
+    clipboard.writeText(safe);
     return { ok: true };
   });
+
+  handleSecure('app:consumePendingAction', ctx, () => ctx.consumePendingAction?.() ?? null);
 
   // --- Downloads ---
 
@@ -316,7 +346,7 @@ export function registerIpcHandlers(ctx: IpcContext): void {
   });
   handleSecure('converter:retry', ctx, (_ev, id) => ctx.controller.retryConversion(IdSchema.parse(id)));
   handleSecure('converter:remove', ctx, (_ev, id) => {
-    ctx.repo.deleteConversionJob(IdSchema.parse(id));
+    ctx.controller.deleteConversionJob(IdSchema.parse(id));
     return { ok: true };
   });
   handleSecure('converter:getHwReport', ctx, () => ctx.controller.getHardwareProbe(false));
@@ -394,9 +424,19 @@ export function registerIpcHandlers(ctx: IpcContext): void {
     const saved = await ctx.controller.applySettings(parsed);
     ctx.logger.setLevel(saved.advanced.logLevel);
     if (app.isPackaged && (process.platform === 'win32' || process.platform === 'darwin')) {
-      try {
-        app.setLoginItemSettings({ openAtLogin: saved.general.launchAtStartup });
-      } catch {}
+      // Never write an ephemeral NSIS Portable %TEMP% path into Windows Startup
+      if (!ctx.isPortable) {
+        try {
+          app.setLoginItemSettings({ openAtLogin: saved.general.launchAtStartup });
+        } catch {}
+      } else if (process.env.PORTABLE_EXECUTABLE_FILE) {
+        try {
+          app.setLoginItemSettings({
+            openAtLogin: saved.general.launchAtStartup,
+            path: process.env.PORTABLE_EXECUTABLE_FILE,
+          });
+        } catch {}
+      }
     }
     return saved;
   });
@@ -464,9 +504,21 @@ export function registerIpcHandlers(ctx: IpcContext): void {
 
   handleSecure('engines:registerNativeHost', ctx, (_ev, rawExtraIds) => {
     const extraIds = z.array(z.string()).optional().parse(rawExtraIds) ?? [];
-    const ids = [...ctx.getAllowedExtensionIds(), ...extraIds];
+    const cleanedExtra: string[] = [];
+    for (const rawId of extraIds) {
+      const normalized = rawId.trim().toLowerCase();
+      if (!normalized) continue;
+      if (!/^[a-p]{32}$/.test(normalized)) {
+        throw new Error(`Invalid Chrome Extension ID "${rawId}". Extension IDs must be exactly 32 characters (a-p).`);
+      }
+      cleanedExtra.push(normalized);
+    }
+    if (cleanedExtra.length > 0) {
+      ctx.saveCustomExtensionIds(cleanedExtra);
+    }
+    const ids = Array.from(new Set([...ctx.getAllowedExtensionIds(), ...cleanedExtra]));
     return registerNativeMessagingHost({
-      manifestDir: path.join(ctx.userDataDir, 'native-messaging'),
+      manifestDir: getDefaultNativeManifestDir(path.join(ctx.userDataDir, 'native-messaging')),
       hostExePath: ctx.enginePaths.nativeHost,
       allowedExtensionIds: ids,
     });

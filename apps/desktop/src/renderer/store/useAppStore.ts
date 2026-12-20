@@ -21,6 +21,7 @@ import type {
 
 interface AppState {
   ready: boolean;
+  bootstrapError: string | null;
   appInfo: AppInfoDto | null;
   settings: AppSettings | null;
   downloads: DownloadJobRecord[];
@@ -67,7 +68,9 @@ interface AppState {
   upsertDownload: (job: DownloadJobRecord) => void;
   removeDownloadLocal: (jobId: string) => void;
   upsertConversion: (cjob: ConversionJobRecord) => void;
+  removeConversionLocal: (id: string) => void;
   setStatsTick: (tick: StatsTickDto) => void;
+  setBrowserConnected: (connected: boolean) => void;
   refreshSchedules: () => Promise<void>;
   refreshPresets: () => Promise<void>;
   refreshExclusions: () => Promise<void>;
@@ -79,6 +82,7 @@ interface AppState {
 
 export const useAppStore = create<AppState>((set, get) => ({
   ready: false,
+  bootstrapError: null,
   appInfo: null,
   settings: null,
   downloads: [],
@@ -114,41 +118,74 @@ export const useAppStore = create<AppState>((set, get) => ({
   toasts: [],
 
   bootstrap: async () => {
-    const api = window.novafetch;
-    const [appInfo, settings, downloads, conversions, presets, schedules, exclusions, nativeHostStatus, stats] =
-      await Promise.all([
-        api.app.getInfo(),
-        api.settings.get(),
-        api.downloads.list(),
-        api.converter.list(),
-        api.converter.listPresets(),
-        api.scheduler.list(),
-        api.settings.getExclusions(),
-        api.engines.nativeHostStatus(),
-        api.downloads.stats(),
-      ]);
+    set({ bootstrapError: null });
+    try {
+      const api = window.novafetch;
+      const [appInfo, settings, downloads, conversions, presets, schedules, exclusions, nativeHostStatus, stats] =
+        await Promise.all([
+          api.app.getInfo(),
+          api.settings.get(),
+          api.downloads.list(),
+          api.converter.list(),
+          api.converter.listPresets(),
+          api.scheduler.list(),
+          api.settings.getExclusions(),
+          api.engines.nativeHostStatus(),
+          api.downloads.stats(),
+        ]);
 
-    set({
-      ready: true,
-      appInfo,
-      settings,
-      downloads,
-      conversions,
-      presets,
-      schedules,
-      exclusions,
-      nativeHostStatus,
-      statsTick: {
-        ...get().statsTick,
-        activeCount: stats.activeDownloads,
-        queuedCount: stats.queuedDownloads,
-        freeDiskBytes: stats.freeDiskBytes,
-        browserConnected: stats.browserIpc.connectedRecently,
-      },
-    });
+      set((prev) => {
+        // Merge live events that arrived while bootstrap IPC calls were in flight (keep newer updatedAt)
+        const mergedDlMap = new Map<string, DownloadJobRecord>();
+        for (const d of downloads) mergedDlMap.set(d.id, d);
+        for (const live of prev.downloads) {
+          const snap = mergedDlMap.get(live.id);
+          if (!snap || live.updatedAt >= snap.updatedAt) {
+            mergedDlMap.set(live.id, live);
+          }
+        }
+        const mergedConvMap = new Map<string, ConversionJobRecord>();
+        for (const c of conversions) mergedConvMap.set(c.id, c);
+        for (const live of prev.conversions) {
+          const snap = mergedConvMap.get(live.id);
+          if (!snap || live.updatedAt >= snap.updatedAt) {
+            mergedConvMap.set(live.id, live);
+          }
+        }
 
-    // Probe engine health and hardware encoders asynchronously so initial render is instantaneous
-    void get().refreshEnginesAndHardware(false);
+        return {
+          ready: true,
+          bootstrapError: null,
+          appInfo,
+          settings,
+          downloads: Array.from(mergedDlMap.values()),
+          conversions: Array.from(mergedConvMap.values()),
+          presets,
+          schedules,
+          exclusions,
+          nativeHostStatus,
+          statsTick: {
+            ...prev.statsTick,
+            activeCount: stats.activeDownloads,
+            queuedCount: stats.queuedDownloads,
+            freeDiskBytes: stats.freeDiskBytes,
+            browserConnected: stats.browserIpc.connectedRecently,
+          },
+        };
+      });
+
+      const pendingAction = await api.app.consumePendingAction().catch(() => null);
+      if (pendingAction === 'add-to-chrome') {
+        set({ activeSection: 'chrome' });
+      }
+
+      // Probe engine health and hardware encoders asynchronously so initial render is instantaneous
+      void get().refreshEnginesAndHardware(false);
+    } catch (err) {
+      set({
+        bootstrapError: err instanceof Error ? err.message : String(err),
+      });
+    }
   },
 
   refreshEnginesAndHardware: async (forceHw = false) => {
@@ -218,7 +255,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       return { conversions: [cjob, ...state.conversions] };
     }),
 
+  removeConversionLocal: (id) =>
+    set((state) => ({
+      conversions: state.conversions.filter((c) => c.id !== id),
+    })),
+
   setStatsTick: (statsTick) => set({ statsTick }),
+  setBrowserConnected: (connected) =>
+    set((state) => ({
+      statsTick: { ...state.statsTick, browserConnected: connected },
+    })),
 
   refreshSchedules: async () => set({ schedules: await window.novafetch.scheduler.list() }),
   refreshPresets: async () => set({ presets: await window.novafetch.converter.listPresets() }),

@@ -76,23 +76,45 @@ export const NewDownloadModal: React.FC = () => {
   const [connections, setConnections] = useState<number>(8);
   const [expectedSha256, setExpectedSha256] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
+  const lastChoicesRef = useRef<{
+    engineChoice: 'auto' | 'aria2' | 'yt-dlp';
+    presetId: string;
+    connections: number;
+  } | null>(null);
 
   const parsed = useMemo(() => parseUniqueUrls(linksText), [linksText]);
   const isSingleLink = parsed.valid.length === 1 && parsed.invalid === 0;
   const singleUrl = isSingleLink ? parsed.valid[0]! : '';
 
+  const resetAnalyzedSelections = () => {
+    setAnalyzed(null);
+    setDownloadType('original');
+    setSelectedFormatId('');
+    setSelectedAudioId('');
+    setSelectedSubLang('');
+    setSelectedPlaylistUrls({});
+  };
+
   useEffect(() => {
     if (!newDownloadOpen) return;
+    const curSettings = useAppStore.getState().settings;
+    const remember = curSettings?.general.rememberLastDialogOptions !== false;
     setLinksText(newDownloadInitialUrl);
-    setAnalyzed(null);
+    resetAnalyzedSelections();
     setError(null);
-    setEngineChoice('auto');
-    setPresetId('none');
     setFilename('');
     setExpectedSha256('');
-    setSaveDir(settings?.general.defaultDownloadDir ?? '');
-    setConnections(settings?.downloads.defaultConnections ?? 8);
-  }, [newDownloadOpen, newDownloadInitialUrl, settings]);
+    setSaveDir(curSettings?.general.defaultDownloadDir ?? '');
+    if (remember && lastChoicesRef.current) {
+      setEngineChoice(lastChoicesRef.current.engineChoice);
+      setPresetId(lastChoicesRef.current.presetId);
+      setConnections(lastChoicesRef.current.connections);
+    } else {
+      setEngineChoice('auto');
+      setPresetId('none');
+      setConnections(curSettings?.downloads.defaultConnections ?? 8);
+    }
+  }, [newDownloadOpen, newDownloadInitialUrl]);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -105,10 +127,10 @@ export const NewDownloadModal: React.FC = () => {
     }
   }, [newDownloadOpen]);
 
-  // Clear stale single-URL inspection if user edits links to a different URL or multiple links
+  // Clear stale single-URL inspection & format selections if user edits links to a different URL or multiple links
   useEffect(() => {
     if (analyzed && (!isSingleLink || (analyzed.url !== singleUrl && analyzed.normalizedUrl !== singleUrl))) {
-      setAnalyzed(null);
+      resetAnalyzedSelections();
     }
   }, [analyzed, isSingleLink, singleUrl]);
 
@@ -147,14 +169,30 @@ export const NewDownloadModal: React.FC = () => {
         const initSel: Record<string, boolean> = {};
         for (const item of res.playlistItems.slice(0, 20)) initSel[item.url] = true;
         setSelectedPlaylistUrls(initSel);
-      } else if (res.formats && res.formats.length > 0) {
         setDownloadType('video');
+        setSelectedFormatId('');
+        setSelectedAudioId('');
+      } else if (res.formats && res.formats.length > 0) {
         const videoFmts = res.formats.filter((f) => f.hasVideo).sort((a, b) => (b.height ?? 0) - (a.height ?? 0));
         const audioFmts = res.formats.filter((f) => !f.hasVideo && f.hasAudio).sort((a, b) => (b.abrKbps ?? 0) - (a.abrKbps ?? 0));
-        setSelectedFormatId(videoFmts[0]?.formatId ?? res.formats[0]?.formatId ?? '');
-        setSelectedAudioId(audioFmts[0]?.formatId ?? '');
+        if (videoFmts.length > 0) {
+          setDownloadType('video');
+          setSelectedFormatId(videoFmts[0]?.formatId ?? '');
+          setSelectedAudioId(audioFmts[0]?.formatId ?? '');
+        } else if (audioFmts.length > 0) {
+          // Audio-only source (e.g. SoundCloud, podcasts): select audio-only mode cleanly
+          setDownloadType('audio');
+          setSelectedFormatId('');
+          setSelectedAudioId(audioFmts[0]?.formatId ?? '');
+        } else {
+          setDownloadType('original');
+          setSelectedFormatId('');
+          setSelectedAudioId('');
+        }
       } else {
         setDownloadType('original');
+        setSelectedFormatId('');
+        setSelectedAudioId('');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -171,6 +209,7 @@ export const NewDownloadModal: React.FC = () => {
       ...preset.options,
       hardwareAccel: settings?.media.hardwareAccel ?? 'auto',
       allowCpuFallback: settings?.media.allowCpuFallback ?? true,
+      keepOriginal: settings?.media.keepOriginalMedia ?? preset.options.keepOriginal,
     };
   };
 
@@ -178,6 +217,10 @@ export const NewDownloadModal: React.FC = () => {
     if (parsed.valid.length === 0) {
       setError('Paste at least one valid link (HTTP, HTTPS, FTP, or magnet).');
       return;
+    }
+
+    if (settings?.general.rememberLastDialogOptions !== false) {
+      lastChoicesRef.current = { engineChoice, presetId, connections };
     }
 
     setSubmitting(true);
@@ -447,21 +490,23 @@ export const NewDownloadModal: React.FC = () => {
               </div>
             )}
 
-            {videoFormats.length > 0 && !analyzed.isPlaylist && (
+            {(videoFormats.length > 0 || audioFormats.length > 0) && !analyzed.isPlaylist && (
               <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
                 <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setDownloadType('video')}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md border font-medium cursor-pointer ${
-                      downloadType === 'video'
-                        ? 'bg-blue-600 text-white border-blue-600'
-                        : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                    }`}
-                  >
-                    <Film className="w-3.5 h-3.5" />
-                    <span>Video (MP4)</span>
-                  </button>
+                  {videoFormats.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setDownloadType('video')}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md border font-medium cursor-pointer ${
+                        downloadType === 'video'
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      <Film className="w-3.5 h-3.5" />
+                      <span>Video (MP4)</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setDownloadType('audio')}
@@ -476,7 +521,7 @@ export const NewDownloadModal: React.FC = () => {
                   </button>
                 </div>
 
-                {downloadType === 'video' && (
+                {downloadType === 'video' && videoFormats.length > 0 && (
                   <div>
                     <label className="block text-slate-500 dark:text-slate-400 mb-1">
                       Video Quality ({videoFormats.length} streams — saves as MP4)

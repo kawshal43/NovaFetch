@@ -13,6 +13,7 @@ import {
 } from '@novafetch/shared';
 import {
   CONTAINER_COMPATIBILITY_MATRIX,
+  type StandardVideoComplianceReport,
   canRemuxLosslessly,
   isAudioOnlyFormat,
   validateConversionOptions,
@@ -149,26 +150,51 @@ export function buildFfmpegArgs(params: {
     '-i', inputPath,
   ];
 
-  // Stream mapping
+  // Stream mapping (explicitly reference probed stream indices so album art / attached_pic is never mapped as video)
+  const resolvedAudioStream = (() => {
+    if (options.audioLanguage) {
+      const lang = options.audioLanguage.trim().toLowerCase();
+      const matched = probe.streams.find(
+        (s) => s.codecType === 'audio' && s.language?.toLowerCase() === lang,
+      );
+      if (matched) return matched;
+    }
+    return probe.audioStream;
+  })();
+
   if (audioOnly) {
     args.push('-vn');
-    if (options.audioLanguage) {
-      args.push('-map', `0:a:m:language:${options.audioLanguage}?`, '-map', '0:a:0');
+    if (resolvedAudioStream) {
+      args.push('-map', `0:${resolvedAudioStream.index}`);
     } else {
       args.push('-map', '0:a:0');
     }
   } else {
-    args.push('-map', '0:v:0');
-    if (probe.audioStream) {
-      if (options.audioLanguage) {
-        args.push('-map', `0:a:m:language:${options.audioLanguage}?`);
-      } else {
-        args.push('-map', '0:a:0?');
-      }
+    if (probe.videoStream) {
+      args.push('-map', `0:${probe.videoStream.index}`);
+    } else {
+      args.push('-map', '0:v:0');
     }
-    if (options.subtitleMode === 'embed') {
+    if (resolvedAudioStream) {
+      args.push('-map', `0:${resolvedAudioStream.index}`);
+    }
+    const hasSubtitles = probe.streams.some((s) => s.codecType === 'subtitle');
+    if (
+      options.subtitleMode === 'embed' &&
+      hasSubtitles &&
+      options.outputFormat !== 'mxf' &&
+      options.outputFormat !== 'avi'
+    ) {
       args.push('-map', '0:s?');
-      args.push('-c:s', options.outputFormat === 'mp4' || options.outputFormat === 'mov' || options.outputFormat === 'm4v' ? 'mov_text' : 'srt');
+      const subCodec =
+        options.outputFormat === 'mp4' || options.outputFormat === 'mov' || options.outputFormat === 'm4v'
+          ? 'mov_text'
+          : options.outputFormat === 'webm'
+            ? 'webvtt'
+            : options.outputFormat === 'ts'
+              ? 'copy'
+              : 'srt';
+      args.push('-c:s', subCodec);
     } else {
       args.push('-sn');
     }
@@ -182,12 +208,32 @@ export function buildFfmpegArgs(params: {
       args.push('-c:v', 'copy');
     } else {
       const effectiveEnc = videoEncoder === 'copy' ? 'libx264' : videoEncoder;
+      const isH264Enc =
+        effectiveEnc === 'libx264' ||
+        effectiveEnc === 'h264_nvenc' ||
+        effectiveEnc === 'h264_qsv' ||
+        effectiveEnc === 'h264_amf' ||
+        effectiveEnc === 'h264_videotoolbox';
+
+      // yuv420p requires even width/height; guard odd-dimension sources without altering normal even resolutions
+      if (
+        isH264Enc &&
+        (!options.resolution || options.resolution === 'original') &&
+        probe.videoStream?.width &&
+        probe.videoStream?.height &&
+        (probe.videoStream.width % 2 !== 0 || probe.videoStream.height % 2 !== 0)
+      ) {
+        filters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+      }
+
       args.push('-c:v', effectiveEnc);
       if (filters.length > 0) {
         args.push('-vf', filters.join(','));
       }
       if (options.constantFrameRate) {
         args.push('-fps_mode', 'cfr');
+      } else if (!options.fps || options.fps === 'original') {
+        args.push('-fps_mode', 'passthrough');
       }
 
       if (effectiveEnc === 'prores_ks') {
@@ -195,10 +241,33 @@ export function buildFfmpegArgs(params: {
         args.push('-profile:v', profileNum, '-pix_fmt', 'yuv422p10le');
       } else if (effectiveEnc === 'dnxhd') {
         if (options.videoCodec === 'dnxhr') {
-          args.push('-profile:v', options.dnxhdProfile || 'dnxhr_hq', '-pix_fmt', 'yuv422p');
+          const dnxProfile = options.dnxhdProfile || 'dnxhr_hq';
+          const dnxPixFmt =
+            dnxProfile === 'dnxhr_hqx'
+              ? 'yuv422p10le'
+              : dnxProfile === 'dnxhr_444'
+                ? 'yuv444p10le'
+                : 'yuv422p';
+          args.push('-profile:v', dnxProfile, '-pix_fmt', dnxPixFmt);
         } else {
-          // Strict SMPTE 1080p DNxHD profile
-          const bitrate = options.videoBitrateKbps ? `${options.videoBitrateKbps}k` : '120M';
+          // Strict SMPTE DNxHD profile matching 1080p or 720p raster & frame rate
+          const res =
+            options.resolution && options.resolution !== 'original'
+              ? options.resolution
+              : probe.videoStream
+                ? `${probe.videoStream.width}x${probe.videoStream.height}`
+                : '1920x1080';
+          const targetFps =
+            typeof options.fps === 'number' ? options.fps : Math.round(probe.videoStream?.fps ?? 25);
+          const defaultBitrate =
+            res === '1280x720'
+              ? targetFps >= 50
+                ? '110M'
+                : '90M'
+              : targetFps >= 29
+                ? '145M'
+                : '120M';
+          const bitrate = options.videoBitrateKbps ? `${options.videoBitrateKbps}k` : defaultBitrate;
           args.push('-b:v', bitrate, '-pix_fmt', 'yuv422p');
         }
       } else if (effectiveEnc === 'mpeg2video' && isMxf) {
@@ -213,7 +282,8 @@ export function buildFfmpegArgs(params: {
           '-bf', '2',
         );
       } else if (hardwareAccelerated) {
-        args.push('-pix_fmt', 'yuv420p');
+        // Intel QSV requires nv12 pixel format; other hardware encoders use yuv420p
+        args.push('-pix_fmt', effectiveEnc.endsWith('_qsv') ? 'nv12' : 'yuv420p');
         if (effectiveEnc.endsWith('_nvenc')) {
           const preset = options.encoderPreset && /^p[1-7]$/.test(options.encoderPreset) ? options.encoderPreset : 'p4';
           args.push('-preset', preset);
@@ -235,7 +305,9 @@ export function buildFfmpegArgs(params: {
           if (options.videoBitrateKbps) {
             args.push('-b:v', `${options.videoBitrateKbps}k`);
           } else {
-            const qp = String(options.crf ?? 22);
+            const rawCrf = options.crf ?? 22;
+            // av1_amf uses 0..255 qindex scale whereas h264_amf/hevc_amf use 0..51 QP
+            const qp = String(effectiveEnc === 'av1_amf' ? Math.min(255, Math.round(rawCrf * 5)) : rawCrf);
             args.push('-rc', 'cqp', '-qp_i', qp, '-qp_p', qp);
           }
         } else if (effectiveEnc.endsWith('_videotoolbox')) {
@@ -245,9 +317,6 @@ export function buildFfmpegArgs(params: {
             const crf = options.crf ?? 22;
             const qv = Math.max(15, Math.min(95, Math.round(100 - crf * 1.6)));
             args.push('-q:v', String(qv));
-          }
-          if (effectiveEnc === 'hevc_videotoolbox' && (options.outputFormat === 'mp4' || options.outputFormat === 'mov' || options.outputFormat === 'm4v')) {
-            args.push('-tag:v', 'hvc1');
           }
         }
       } else {
@@ -264,16 +333,62 @@ export function buildFfmpegArgs(params: {
             args.push('-crf', String(options.crf ?? (effectiveEnc === 'libx265' ? 26 : 20)));
           }
         } else if (effectiveEnc === 'libsvtav1') {
-          args.push('-preset', '6', '-crf', String(options.crf ?? 30));
-        } else if (effectiveEnc === 'libvpx-vp9' || effectiveEnc === 'libvpx') {
+          const svtPresetMap: Record<string, string> = {
+            ultrafast: '10',
+            superfast: '9',
+            veryfast: '8',
+            faster: '7',
+            fast: '7',
+            medium: '6',
+            slow: '4',
+            slower: '3',
+            veryslow: '2',
+          };
+          const svtPreset = svtPresetMap[options.encoderPreset ?? ''] ?? '6';
+          if (options.videoBitrateKbps) {
+            args.push('-preset', svtPreset, '-b:v', `${options.videoBitrateKbps}k`);
+          } else {
+            args.push('-preset', svtPreset, '-crf', String(options.crf ?? 30));
+          }
+        } else if (effectiveEnc === 'libvpx-vp9') {
           if (options.videoBitrateKbps) {
             args.push('-b:v', `${options.videoBitrateKbps}k`);
           } else {
             args.push('-crf', String(options.crf ?? 30), '-b:v', '0');
           }
+        } else if (effectiveEnc === 'libvpx') {
+          // VP8 requires a non-zero target bitrate ceiling when using -crf (passing -b:v 0 crushes VP8 to ~256 kbps)
+          if (options.videoBitrateKbps) {
+            args.push('-b:v', `${options.videoBitrateKbps}k`);
+          } else {
+            args.push('-crf', String(options.crf ?? 22), '-b:v', '2500k');
+          }
         } else if (options.videoBitrateKbps) {
           args.push('-b:v', `${options.videoBitrateKbps}k`);
         }
+      }
+
+      if (
+        options.outputFormat === 'mp4' &&
+        (effectiveEnc === 'libx264' ||
+          effectiveEnc === 'h264_nvenc' ||
+          effectiveEnc === 'h264_qsv' ||
+          effectiveEnc === 'h264_amf' ||
+          effectiveEnc === 'h264_videotoolbox')
+      ) {
+        args.push('-tag:v', 'avc1');
+      }
+
+      // Tag HEVC as hvc1 in MP4/MOV/M4V across all encoders (NVIDIA/Intel/AMD/CPU/Apple) for QuickTime/Apple playback
+      if (
+        (options.outputFormat === 'mp4' || options.outputFormat === 'mov' || options.outputFormat === 'm4v') &&
+        (effectiveEnc === 'libx265' ||
+          effectiveEnc === 'hevc_nvenc' ||
+          effectiveEnc === 'hevc_qsv' ||
+          effectiveEnc === 'hevc_amf' ||
+          effectiveEnc === 'hevc_videotoolbox')
+      ) {
+        args.push('-tag:v', 'hvc1');
       }
     }
   }
@@ -327,6 +442,9 @@ function executeFfmpeg(
     }
 
     const proc = spawn(ffmpegPath, args, { shell: false, windowsHide: true });
+    proc.stdin?.on('error', () => {
+      // Ignore EPIPE when FFmpeg exits before 'q\n' flushes
+    });
     onSpawned?.(proc);
 
     let stderrBuf = '';
@@ -341,7 +459,7 @@ function executeFfmpeg(
         proc.stdin?.write('q\n');
       } catch {}
       setTimeout(() => {
-        if (!proc.killed) {
+        if (proc.exitCode === null) {
           try {
             proc.kill('SIGKILL');
           } catch {}
@@ -372,7 +490,7 @@ function executeFfmpeg(
         } else if (key === 'speed') {
           const parsed = Number(val.replace(/x$/i, ''));
           if (Number.isFinite(parsed)) currentSpeed = parsed;
-        } else if (key === 'out_time_us' || key === 'out_time_ms') {
+        } else if (key === 'out_time_us') {
           const rawUs = Number(val);
           if (Number.isFinite(rawUs) && rawUs >= 0) {
             const outTimeSec = rawUs / 1_000_000;
@@ -463,13 +581,26 @@ export async function runMediaConversion(params: RunConversionParams): Promise<C
 
   if (options.mode === 'smart' && !hasFilters) {
     const remux = canRemuxLosslessly(probe, options.outputFormat);
-    if (!audioOnly && remux.canRemuxVideo) {
+    const srcVCodec = probe.videoStream?.codecName.toLowerCase() ?? '';
+    const srcPixFmt = probe.videoStream?.pixFmt?.toLowerCase() ?? '';
+    const srcACodec = probe.audioStream?.codecName.toLowerCase() ?? '';
+    const requestedExplicitVideo = Boolean(options.videoCodec && options.videoCodec !== 'copy');
+    const requestedExplicitAudio = Boolean(options.audioCodec && options.audioCodec !== 'copy');
+
+    const videoMatchesExplicit =
+      !requestedExplicitVideo ||
+      (options.videoCodec === 'h264'
+        ? srcVCodec === 'h264' && (srcPixFmt === '' || srcPixFmt === 'yuv420p' || srcPixFmt === 'yuvj420p')
+        : srcVCodec === options.videoCodec || (options.videoCodec === 'mpeg2' && srcVCodec === 'mpeg2video'));
+    const audioMatchesExplicit = !requestedExplicitAudio || !probe.audioStream || srcACodec === options.audioCodec;
+
+    if (!audioOnly && remux.canRemuxVideo && videoMatchesExplicit) {
       desiredVideoCodec = 'copy';
       wasRemuxed = true;
     } else if (!audioOnly && desiredVideoCodec === 'copy') {
       desiredVideoCodec = rule.defaultVideoCodec ?? 'h264';
     }
-    if (remux.canRemuxAudio) {
+    if (remux.canRemuxAudio && audioMatchesExplicit) {
       desiredAudioCodec = 'copy';
       if (audioOnly) wasRemuxed = true;
     } else if (desiredAudioCodec === 'copy') {
@@ -489,8 +620,10 @@ export async function runMediaConversion(params: RunConversionParams): Promise<C
   const audioEncoder = AUDIO_ENCODER_MAP[desiredAudioCodec];
 
   // Prepare safe staging output path on same volume for atomic rename
+  // Only strip trailing extension if it is an actual media container extension (preserves dotted titles like "Node.js v24.10")
+  const KNOWN_MEDIA_EXT_RE = /\.(mp4|mkv|mov|webm|avi|m4v|mxf|ts|flv|wmv|ogv|3gp|mp3|wav|aac|m4a|flac|ogg|opus|aiff|aif)$/i;
   const baseStem = params.outputFilename
-    ? params.outputFilename.replace(/\.[^.]+$/, '')
+    ? params.outputFilename.replace(KNOWN_MEDIA_EXT_RE, '')
     : path.basename(inputPath, path.extname(inputPath));
   const rawFinalName = clampFilenameForDirectory(outputDir, `${baseStem}.${options.outputFormat}`);
   const finalName = resolveCollisionFilename(rawFinalName, (cand) => fs.existsSync(path.join(outputDir, cand)));
@@ -567,6 +700,33 @@ export async function runMediaConversion(params: RunConversionParams): Promise<C
     fs.rmSync(tempOutputPath, { force: true });
     throw err;
   }
+}
+
+export function buildStandardH264Mp4Options(params: {
+  compliance: StandardVideoComplianceReport;
+  hardwareAccel: ConversionOptions['hardwareAccel'];
+  allowCpuFallback: boolean;
+  outputDir: string;
+  outputFilename?: string;
+}): ConversionOptions {
+  return {
+    mode: 'custom',
+    presetId: 'max-compatibility',
+    outputFormat: 'mp4',
+    videoCodec: params.compliance.needsVideoEncode ? 'h264' : 'copy',
+    audioCodec: params.compliance.needsAudioEncode ? 'aac' : 'copy',
+    resolution: 'original',
+    fps: 'original',
+    crf: 18,
+    audioBitrateKbps: 192,
+    encoderPreset: 'fast',
+    fastStart: true,
+    hardwareAccel: params.hardwareAccel,
+    allowCpuFallback: params.allowCpuFallback,
+    keepOriginal: false,
+    outputDir: params.outputDir,
+    outputFilename: params.outputFilename,
+  };
 }
 
 export function isOutputFormatAudioOnly(fmt: ConversionOptions['outputFormat']): boolean {

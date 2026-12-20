@@ -15,6 +15,7 @@ export interface Aria2Status {
   connections: number;
   errorCode?: string;
   errorMessage?: string;
+  followedBy?: string[];
   files: Array<{
     path: string;
     length: number;
@@ -55,11 +56,12 @@ export class Aria2Manager {
   private rpcIdCounter = 1;
   private started = false;
   private stopping = false;
+  private startPromise: Promise<void> | null = null;
 
   constructor(private readonly opts: Aria2ManagerOptions) {}
 
   public isRunning(): boolean {
-    return this.started && this.proc !== null && !this.proc.killed;
+    return this.started && this.proc !== null && this.proc.exitCode === null;
   }
 
   public getRpcEndpoint(): { port: number; running: boolean } {
@@ -67,6 +69,15 @@ export class Aria2Manager {
   }
 
   public async start(): Promise<void> {
+    if (this.isRunning()) return;
+    if (this.startPromise) return this.startPromise;
+    this.startPromise = this.startInternal().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  private async startInternal(): Promise<void> {
     if (this.isRunning()) return;
     if (!fs.existsSync(this.opts.aria2Path)) {
       throw new Error(`aria2c binary not found at ${this.opts.aria2Path}`);
@@ -165,7 +176,7 @@ export class Aria2Manager {
       await this.call('aria2.shutdown', []);
     } catch {}
     await new Promise((r) => setTimeout(r, 300));
-    if (this.proc && !this.proc.killed) {
+    if (this.proc && this.proc.exitCode === null) {
       if (this.proc.pid && this.opts.processTracker) {
         this.opts.processTracker.killProcessTree(this.proc.pid);
       } else {
@@ -218,8 +229,10 @@ export class Aria2Manager {
       'max-download-limit': String(params.speedLimitBps ?? 0),
     };
     const headerList: string[] = [];
-    if (params.headers?.referer) headerList.push(`Referer: ${params.headers.referer}`);
-    if (params.headers?.userAgent) rpcOpts['user-agent'] = params.headers.userAgent;
+    const safeReferer = params.headers?.referer?.replace(/[\r\n\0]/g, '').trim();
+    const safeUa = params.headers?.userAgent?.replace(/[\r\n\0]/g, '').trim();
+    if (safeReferer) headerList.push(`Referer: ${safeReferer}`);
+    if (safeUa) rpcOpts['user-agent'] = safeUa;
     if (headerList.length > 0) rpcOpts.header = headerList;
 
     return this.call<string>('aria2.addUri', [[params.url], rpcOpts]);
@@ -241,9 +254,10 @@ export class Aria2Manager {
     await this.ensureStarted();
     const raw = await this.call<Record<string, unknown>>('aria2.tellStatus', [
       gid,
-      ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'uploadSpeed', 'connections', 'errorCode', 'errorMessage', 'files'],
+      ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'uploadSpeed', 'connections', 'errorCode', 'errorMessage', 'followedBy', 'files'],
     ]);
     const rawFiles = Array.isArray(raw.files) ? (raw.files as Array<Record<string, unknown>>) : [];
+    const followedBy = Array.isArray(raw.followedBy) ? raw.followedBy.map((g) => String(g)) : undefined;
     return {
       gid: String(raw.gid),
       status: String(raw.status) as Aria2Status['status'],
@@ -254,6 +268,7 @@ export class Aria2Manager {
       connections: Number(raw.connections ?? 0),
       errorCode: raw.errorCode ? String(raw.errorCode) : undefined,
       errorMessage: raw.errorMessage ? String(raw.errorMessage) : undefined,
+      followedBy: followedBy && followedBy.length > 0 ? followedBy : undefined,
       files: rawFiles.map((f) => ({
         path: String(f.path ?? ''),
         length: Number(f.length ?? 0),

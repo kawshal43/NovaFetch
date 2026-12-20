@@ -18,6 +18,7 @@ import { HelpDiagnosticsView } from './components/HelpDiagnosticsView';
 export const App: React.FC = () => {
   const {
     ready,
+    bootstrapError,
     settings,
     activeSection,
     selectedJobId,
@@ -25,7 +26,9 @@ export const App: React.FC = () => {
     upsertDownload,
     removeDownloadLocal,
     upsertConversion,
+    removeConversionLocal,
     setStatsTick,
+    setBrowserConnected,
     setSection,
     openNewDownload,
     setBatchModalOpen,
@@ -51,7 +54,9 @@ export const App: React.FC = () => {
         pushToast('success', 'Download completed', job.filename);
       }),
       window.novafetch.events.onConversionUpdated((cjob) => upsertConversion(cjob)),
+      window.novafetch.events.onConversionRemoved((id) => removeConversionLocal(id)),
       window.novafetch.events.onStatsTick((tick) => setStatsTick(tick)),
+      window.novafetch.events.onBrowserStatus((st) => setBrowserConnected(Boolean(st.connected))),
       window.novafetch.events.onOpenNewDownload(() => openNewDownload('')),
       window.novafetch.events.onOpenAddToChrome(() => setSection('chrome')),
       window.novafetch.events.onClipboardUrlDetected((url) => {
@@ -93,9 +98,19 @@ export const App: React.FC = () => {
         e.preventDefault();
         document.getElementById('novafetch-search-input')?.focus();
       } else if (e.key === 'Escape') {
-        closeNewDownload();
-        setBatchModalOpen(false);
-        setSelectedJobId(null);
+        // Close topmost overlay first without dismissing background drawer prematurely
+        const st = useAppStore.getState();
+        if (st.pendingExecutableFile) {
+          setPendingExecutableFile(null);
+        } else if (st.pendingDeleteJob) {
+          setPendingDeleteJob(null);
+        } else if (st.newDownloadOpen) {
+          closeNewDownload();
+        } else if (st.batchModalOpen) {
+          setBatchModalOpen(false);
+        } else if (st.selectedJobId) {
+          setSelectedJobId(null);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -123,8 +138,23 @@ export const App: React.FC = () => {
 
   if (!ready) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-500 text-sm">
-        Initializing NovaFetch...
+      <div className="h-screen w-screen flex flex-col items-center justify-center gap-3 bg-slate-50 dark:bg-slate-950 text-slate-500 text-sm p-6 text-center">
+        {bootstrapError ? (
+          <>
+            <AlertTriangle className="w-6 h-6 text-amber-500" />
+            <div className="font-semibold text-slate-800 dark:text-slate-100">Failed to initialize NovaFetch</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400 max-w-md break-words">{bootstrapError}</div>
+            <button
+              type="button"
+              onClick={() => void bootstrap()}
+              className="px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium cursor-pointer"
+            >
+              Retry
+            </button>
+          </>
+        ) : (
+          <span>Initializing NovaFetch...</span>
+        )}
       </div>
     );
   }
