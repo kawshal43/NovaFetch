@@ -66,17 +66,62 @@ function encodePng(width, height, rgba) {
   ]);
 }
 
-function encodeIco(pngEntries) {
-  // Modern Windows ICO supports PNG-encoded images for all sizes cleanly (Vista/Win7/Win10/Win11)
-  const count = pngEntries.length;
+function encodeIcoBmpDib(size, rgba) {
+  // Standard 32-bit BGRA BMP DIB (BITMAPINFOHEADER + bottom-up XOR BGRA pixels + 4-byte-aligned 1-bpp AND mask)
+  // Compatible with EVERY Windows API: Shell32, LoadImageW, System.Drawing.Icon, rcedit, Explorer, and Electron.
+  const header = Buffer.alloc(40);
+  header.writeUInt32LE(40, 0);          // biSize
+  header.writeInt32LE(size, 4);         // biWidth
+  header.writeInt32LE(size * 2, 8);     // biHeight (XOR + AND masks combined)
+  header.writeUInt16LE(1, 12);          // biPlanes
+  header.writeUInt16LE(32, 14);         // biBitCount (32-bit BGRA)
+  header.writeUInt32LE(0, 16);          // biCompression = BI_RGB
+  const xorSize = size * size * 4;
+  const andRowStride = Math.ceil(size / 32) * 4;
+  const andSize = andRowStride * size;
+  header.writeUInt32LE(xorSize + andSize, 20); // biSizeImage
+
+  const xorBuf = Buffer.alloc(xorSize);
+  const andBuf = Buffer.alloc(andSize);
+
+  for (let y = 0; y < size; y++) {
+    const srcY = size - 1 - y; // BMP DIB rows are stored bottom-up
+    for (let x = 0; x < size; x++) {
+      const srcIdx = (srcY * size + x) * 4;
+      const dstIdx = (y * size + x) * 4;
+      const r = rgba[srcIdx];
+      const g = rgba[srcIdx + 1];
+      const b = rgba[srcIdx + 2];
+      const a = rgba[srcIdx + 3];
+      xorBuf[dstIdx] = b;
+      xorBuf[dstIdx + 1] = g;
+      xorBuf[dstIdx + 2] = r;
+      xorBuf[dstIdx + 3] = a;
+      // Set AND mask bit to 1 for fully transparent pixels
+      if (a === 0) {
+        andBuf[y * andRowStride + (x >> 3)] |= 0x80 >> (x & 7);
+      }
+    }
+  }
+  return Buffer.concat([header, xorBuf, andBuf]);
+}
+
+function encodeIco(entries) {
+  // Microsoft ICO specification: BMP DIB for sizes < 256 (16..128) and PNG for 256x256
+  const count = entries.length;
   const header = Buffer.alloc(6);
   header.writeUInt16LE(0, 0); // reserved
   header.writeUInt16LE(1, 2); // type 1 = ICO
   header.writeUInt16LE(count, 4);
 
+  const payloads = entries.map(({ size, rgba, png }) => ({
+    size,
+    data: size >= 256 ? png : encodeIcoBmpDib(size, rgba),
+  }));
+
   const dirEntries = [];
   let offset = 6 + count * 16;
-  for (const { size, png } of pngEntries) {
+  for (const { size, data } of payloads) {
     const entry = Buffer.alloc(16);
     entry[0] = size >= 256 ? 0 : size;
     entry[1] = size >= 256 ? 0 : size;
@@ -84,12 +129,12 @@ function encodeIco(pngEntries) {
     entry[3] = 0; // reserved
     entry.writeUInt16LE(1, 4); // planes
     entry.writeUInt16LE(32, 6); // bpp
-    entry.writeUInt32LE(png.length, 8);
+    entry.writeUInt32LE(data.length, 8);
     entry.writeUInt32LE(offset, 12);
     dirEntries.push(entry);
-    offset += png.length;
+    offset += data.length;
   }
-  return Buffer.concat([header, ...dirEntries, ...pngEntries.map((e) => e.png)]);
+  return Buffer.concat([header, ...dirEntries, ...payloads.map((p) => p.data)]);
 }
 
 function encodeIcns(pngBySize) {
@@ -192,7 +237,7 @@ function sampleIcon(u, v) {
   return [r, g, b, alpha * 255];
 }
 
-function renderIcon(size) {
+function renderIconRgba(size) {
   const ss = size <= 32 ? 4 : 2; // supersampling for razor-sharp edges
   const buf = Buffer.alloc(size * size * 4);
   for (let y = 0; y < size; y++) {
@@ -228,7 +273,7 @@ function renderIcon(size) {
       }
     }
   }
-  return encodePng(size, size, buf);
+  return buf;
 }
 
 // Write crisp vector SVG master
@@ -254,10 +299,11 @@ const icoSizeSet = new Set([16, 24, 32, 48, 64, 128, 256]);
 const icoEntries = [];
 const pngBySize = new Map();
 for (const size of allSizes) {
-  const png = renderIcon(size);
+  const rgba = renderIconRgba(size);
+  const png = encodePng(size, size, rgba);
   pngBySize.set(size, png);
   if (icoSizeSet.has(size)) {
-    icoEntries.push({ size, png });
+    icoEntries.push({ size, rgba, png });
   }
   fs.writeFileSync(path.join(ICONS_DIR, `icon-${size}.png`), png);
 }

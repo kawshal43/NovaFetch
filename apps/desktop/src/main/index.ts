@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, clipboard, Notification, session } from 'electron';
+import { app, BrowserWindow, clipboard, nativeImage, Notification, session } from 'electron';
 import { APP_BRANDING, validateDownloadUrl } from '@novafetch/shared';
 import { NovaFetchDatabase, NovaFetchRepository } from '@novafetch/database';
 import { DownloadController, DownloadScheduler, getPlatformEnginesSubdir, resolveEnginePaths } from '@novafetch/download-core';
@@ -189,8 +189,11 @@ if (!gotLock) {
   });
 
   void app.whenReady().then(async () => {
+    // Keep automated/dev electron.exe runs on a separate AppUserModelID so they never pollute Windows's taskbar icon cache for NovaFetch
+    const effectiveAppId =
+      app.isPackaged && !TEST_USER_DATA_DIR ? APP_BRANDING.appId : `${APP_BRANDING.appId}.dev`;
     if (process.platform === 'win32') {
-      app.setAppUserModelId(APP_BRANDING.appId);
+      app.setAppUserModelId(effectiveAppId);
     }
     const userDataDir = INITIAL_USER_DATA_DIR;
     const resourceRoot = resolveResourceRoot();
@@ -255,17 +258,44 @@ if (!gotLock) {
 
     const iconPng = path.join(resourceRoot, 'icons', 'icon.png');
     const iconIco = path.join(resourceRoot, 'icons', 'icon.ico');
-    const trayIcon = path.join(resourceRoot, 'icons', 'icon-32.png');
+    const trayIcon =
+      process.platform === 'win32' && fs.existsSync(iconIco)
+        ? iconIco
+        : path.join(resourceRoot, 'icons', 'icon-32.png');
     const windowIcon =
       process.platform === 'win32'
         ? (fs.existsSync(iconIco) ? iconIco : fs.existsSync(iconPng) ? iconPng : undefined)
         : (fs.existsSync(iconPng) ? iconPng : undefined);
+    const windowIconImage = (() => {
+      if (windowIcon) {
+        const img = nativeImage.createFromPath(windowIcon);
+        if (!img.isEmpty()) return img;
+      }
+      if (fs.existsSync(iconPng)) {
+        const img = nativeImage.createFromPath(iconPng);
+        if (!img.isEmpty()) return img;
+      }
+      return undefined;
+    })();
+    const winAppIconPath =
+      process.platform === 'win32'
+        ? app.isPackaged
+          ? IS_PORTABLE && PORTABLE_EXE_FILE && fs.existsSync(PORTABLE_EXE_FILE)
+            ? PORTABLE_EXE_FILE
+            : app.getPath('exe')
+          : fs.existsSync(iconIco)
+            ? iconIco
+            : undefined
+        : undefined;
 
     popupManager = new DownloadPopupManager({
       preloadPath: path.join(__dirname, 'preload.cjs'),
       devServerUrl: DEV_SERVER_URL,
       prodHtmlPath: PROD_HTML_PATH,
       iconPath: windowIcon,
+      appId: effectiveAppId,
+      appIconPath: winAppIconPath,
+      relaunchCommand: app.isPackaged && winAppIconPath ? `"${winAppIconPath}"` : undefined,
       controller,
       onShowMainApp: showMainWindow,
     });
@@ -370,7 +400,7 @@ if (!gotLock) {
       minWidth: 1024,
       minHeight: 640,
       title: APP_BRANDING.displayName,
-      icon: windowIcon,
+      icon: windowIconImage ?? windowIcon,
       backgroundColor: '#0f172a',
       show: false,
       autoHideMenuBar: true,
@@ -384,6 +414,21 @@ if (!gotLock) {
         devTools: !app.isPackaged || process.env.NOVAFETCH_ENABLE_DEVTOOLS === '1',
       },
     });
+
+    if (process.platform === 'win32') {
+      if (windowIconImage) {
+        mainWindow.setIcon(windowIconImage);
+      }
+      if (winAppIconPath) {
+        mainWindow.setAppDetails({
+          appId: effectiveAppId,
+          appIconPath: winAppIconPath,
+          appIconIndex: 0,
+          relaunchCommand: app.isPackaged ? `"${winAppIconPath}"` : undefined,
+          relaunchDisplayName: APP_BRANDING.name,
+        });
+      }
+    }
 
     // Restrict navigation, webviews, and external popups strictly
     mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BrowserWindow, screen } from 'electron';
+import { BrowserWindow, nativeImage, screen } from 'electron';
 import { APP_BRANDING, classifyFileCategory, sanitizeFilename } from '@novafetch/shared';
 import type { DownloadController } from '@novafetch/download-core';
 
@@ -34,6 +34,9 @@ export interface DownloadPopupManagerOptions {
   devServerUrl: string | null;
   prodHtmlPath: string;
   iconPath?: string;
+  appId?: string;
+  appIconPath?: string;
+  relaunchCommand?: string;
   controller: DownloadController;
   onShowMainApp: () => void;
 }
@@ -185,13 +188,19 @@ export class DownloadPopupManager {
     const offset = (this.staggerIndex % 5) * 28;
     this.staggerIndex++;
 
+    const popupIconImg =
+      this.opts.iconPath && fs.existsSync(this.opts.iconPath)
+        ? nativeImage.createFromPath(this.opts.iconPath)
+        : undefined;
+    const resolvedPopupIcon = popupIconImg && !popupIconImg.isEmpty() ? popupIconImg : undefined;
+
     const win = new BrowserWindow({
       width,
       height,
       minWidth: 460,
       minHeight: 300,
       title,
-      icon: this.opts.iconPath && fs.existsSync(this.opts.iconPath) ? this.opts.iconPath : undefined,
+      icon: resolvedPopupIcon ?? (this.opts.iconPath && fs.existsSync(this.opts.iconPath) ? this.opts.iconPath : undefined),
       backgroundColor: '#0f172a',
       show: false,
       autoHideMenuBar: true,
@@ -206,6 +215,21 @@ export class DownloadPopupManager {
         devTools: Boolean(this.opts.devServerUrl) || process.env.NOVAFETCH_ENABLE_DEVTOOLS === '1',
       },
     });
+
+    if (process.platform === 'win32') {
+      if (resolvedPopupIcon) {
+        win.setIcon(resolvedPopupIcon);
+      }
+      if (this.opts.appId && this.opts.appIconPath) {
+        win.setAppDetails({
+          appId: this.opts.appId,
+          appIconPath: this.opts.appIconPath,
+          appIconIndex: 0,
+          relaunchCommand: this.opts.relaunchCommand,
+          relaunchDisplayName: APP_BRANDING.name,
+        });
+      }
+    }
 
     // Stagger concurrent popup windows while clamping strictly inside the primary display workArea
     try {
