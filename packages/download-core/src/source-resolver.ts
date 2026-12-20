@@ -46,6 +46,108 @@ const KNOWN_VIDEO_PLATFORM_DOMAINS = [
   'loom.com',
 ] as const;
 
+function isFacebookHost(host: string): boolean {
+  const h = host.toLowerCase();
+  return h === 'facebook.com' || h.endsWith('.facebook.com');
+}
+
+/**
+ * Rewrites Facebook desktop/mobile URL variants that yt-dlp rejects as Unsupported URL
+ * (/reels/<id>/, /<user>/reel/<id>/, /watch/<id>/, /videos/<id>/) into canonical URLs
+ * supported by yt-dlp's [facebook] / [facebook:reel] extractors.
+ */
+export function canonicalizeFacebookUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (!isFacebookHost(host)) return rawUrl;
+
+    for (const param of Array.from(parsed.searchParams.keys())) {
+      if (
+        param.startsWith('__cft__') ||
+        param === '__tn__' ||
+        param === 'ref' ||
+        param === 'notif_id' ||
+        param === 'notif_t' ||
+        param === 'acontext' ||
+        param === 'mibextid' ||
+        param === 'rdid' ||
+        param === 'comment_tracking'
+      ) {
+        parsed.searchParams.delete(param);
+      }
+    }
+    parsed.hash = '';
+
+    const p = parsed.pathname;
+    const reelMatch = p.match(/^\/(?:[^/]+\/)?reels?\/(\d{5,})(?:\/|$)/i);
+    if (reelMatch?.[1]) {
+      return `https://www.facebook.com/reel/${reelMatch[1]}/`;
+    }
+    const watchOrVideosId = p.match(/^\/(?:watch|videos)\/(\d{5,})(?:\/|$)/i);
+    if (watchOrVideosId?.[1]) {
+      return `https://www.facebook.com/watch/?v=${watchOrVideosId[1]}`;
+    }
+    const vParam = parsed.searchParams.get('v');
+    if (vParam && /^\d{5,}$/.test(vParam) && /^\/(?:watch(?:\/live)?\/?|video\.php)$/i.test(p)) {
+      return `https://www.facebook.com/watch/?v=${vParam}`;
+    }
+    if (host !== 'www.facebook.com') {
+      parsed.hostname = 'www.facebook.com';
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+async function resolveFacebookShareRedirectIfNeeded(rawUrl: string): Promise<string> {
+  const canonical = canonicalizeFacebookUrl(rawUrl);
+  try {
+    const parsed = new URL(canonical);
+    const host = parsed.hostname.toLowerCase();
+    const isShareLink =
+      (isFacebookHost(host) && /^\/share\/[rvp]\/[^/]+/i.test(parsed.pathname)) ||
+      host === 'fb.watch' ||
+      host.endsWith('.fb.watch');
+    if (!isShareLink) return canonical;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch(canonical, {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+          Range: 'bytes=0-0',
+        },
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      await res.body?.cancel().catch(() => {});
+      if (res.url && res.url !== canonical) {
+        const dest = canonicalizeFacebookUrl(res.url);
+        const destParsed = new URL(dest);
+        if (
+          isFacebookHost(destParsed.hostname) &&
+          !/^\/login/i.test(destParsed.pathname) &&
+          !destParsed.searchParams.has('_fb_noscript') &&
+          (/^\/reel\/\d{5,}/i.test(destParsed.pathname) ||
+            (destParsed.pathname.startsWith('/watch') && /^\d{5,}$/.test(destParsed.searchParams.get('v') ?? '')) ||
+            /\/videos\/(?:[^/]+\/)?\d{5,}/i.test(destParsed.pathname) ||
+            /\/posts\/[^/]+/i.test(destParsed.pathname) ||
+            /\/permalink\/\d+/i.test(destParsed.pathname))
+        ) {
+          return dest;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {}
+  return canonical;
+}
+
 function isKnownVideoPlatformUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -259,10 +361,11 @@ function classifyYtDlpError(stderr: string): { isDrm: boolean; isTransient: bool
 }
 
 export async function analyzeWithYtDlp(
-  url: string,
+  rawUrl: string,
   options: ResolveSourceOptions,
   flatPlaylist = false,
 ): Promise<AnalyzedSource> {
+  const url = await resolveFacebookShareRedirectIfNeeded(rawUrl);
   const args: string[] = [
     '--dump-single-json',
     '--no-warnings',
@@ -474,7 +577,7 @@ export async function resolveDownloadSource(rawUrl: string, options: ResolveSour
     };
   }
 
-  const normalizedUrl = checked.normalized;
+  const normalizedUrl = canonicalizeFacebookUrl(checked.normalized);
   const inferred = inferSourceKindFromUrl(normalizedUrl);
   const site = extractSiteLabel(normalizedUrl);
 

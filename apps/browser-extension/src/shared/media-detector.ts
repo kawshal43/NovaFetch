@@ -211,12 +211,38 @@ export function normalizeVideoPageUrl(rawUrl: string): string {
           param === 'notif_t' ||
           param === 'acontext' ||
           param === 'mibextid' ||
-          param === 'rdid'
+          param === 'rdid' ||
+          param === 'comment_tracking'
         ) {
           parsed.searchParams.delete(param);
         }
       }
       parsed.hash = '';
+      const p = parsed.pathname;
+      // Canonicalize Facebook desktop/mobile URL variants that yt-dlp's [facebook] extractor rejects as Unsupported URL:
+      // /reels/<id>/, /<user>/reel/<id>/, /<user>/reels/<id>/ -> https://www.facebook.com/reel/<id>/
+      const reelMatch = p.match(/^\/(?:[^/]+\/)?reels?\/(\d{5,})(?:\/|$)/i);
+      if (reelMatch?.[1]) {
+        return `https://www.facebook.com/reel/${reelMatch[1]}/`;
+      }
+      // /watch/<id>/ or /videos/<id>/ (root without username) -> https://www.facebook.com/watch/?v=<id>
+      const watchPathId = p.match(/^\/(?:watch|videos)\/(\d{5,})(?:\/|$)/i);
+      if (watchPathId?.[1]) {
+        return `https://www.facebook.com/watch/?v=${watchPathId[1]}`;
+      }
+      // /watch/?v=<id>, /watch/live/?v=<id>, /video.php?v=<id> -> https://www.facebook.com/watch/?v=<id>
+      const vParam = parsed.searchParams.get('v');
+      if (
+        vParam &&
+        /^\d{5,}$/.test(vParam) &&
+        /^\/(?:watch(?:\/live)?\/?|video\.php)$/i.test(p)
+      ) {
+        return `https://www.facebook.com/watch/?v=${vParam}`;
+      }
+      // Normalize web.facebook.com / m.facebook.com / mbasic.facebook.com -> www.facebook.com for share links & posts
+      if (host !== 'www.facebook.com') {
+        parsed.hostname = 'www.facebook.com';
+      }
       return parsed.toString();
     }
     return parsed.toString();
@@ -260,18 +286,20 @@ export function detectKnownVideoPage(
       };
     }
 
-    const fbWatchMatch = p.match(/^\/watch\/([^/]+)/i);
+    const fbWatchMatch = p.match(/^\/watch\/(\d{5,})(?:\/|$)/i);
     const isFbWatchId = Boolean(
       fbWatchMatch?.[1] && !FACEBOOK_NON_VIDEO_WATCH_PATHS.has(fbWatchMatch[1].toLowerCase()),
     );
+    const fbVParam = parsed.searchParams.get('v');
+    const hasNumericV = Boolean(fbVParam && /^\d{5,}$/.test(fbVParam));
     const isFacebookVideo =
       (hostMatchesDomain(host, 'facebook.com') &&
-        (((p === '/watch' || p === '/watch/' || p === '/watch/live' || p === '/watch/live/') &&
-          parsed.searchParams.has('v')) ||
-          (p === '/video.php' && parsed.searchParams.has('v')) ||
+        (((p === '/watch' || p === '/watch/' || p === '/watch/live' || p === '/watch/live/') && hasNumericV) ||
+          (p === '/video.php' && hasNumericV) ||
           isFbWatchId ||
-          /^\/(reel|reels|share\/v|share\/r)\/[^/]+/i.test(p) ||
-          /\/videos\/(?:[^/]+\/)?\d+/i.test(p))) ||
+          /^\/(?:[^/]+\/)?reels?\/\d{5,}(?:\/|$)/i.test(p) ||
+          /^\/share\/[rv]\/[^/]+/i.test(p) ||
+          /\/videos\/(?:[^/]+\/)?\d{5,}(?:\/|$)/i.test(p))) ||
       (hostMatchesDomain(host, 'fb.watch') && p.length > 1);
 
     const isOtherVideoPage =

@@ -1,3 +1,3 @@
-50d897a0ead5b3623e392fc8d9ef0bf94d229ad2aec03d9974f0a3ed86a18557  NovaFetch-Setup-1.0.0-x64.exe
+0709ef3dbe67c30ac3f4b7b51f1cd05c1d244d063251a1587a1a3fce5351f6d0  NovaFetch-Setup-1.0.0-x64.exe
 f3806fa5bcc119c574758d43422c8654657856bde0adde4755e26a923ea7a610  NovaFetch-Portable-1.0.0-x64.exe
-52ca611c44fc79e01a8def0572d11f5dbf0ae389bcadd922c92becc5c895edf6  NovaFetch-Chrome-Extension-1.0.0.zip
+8e247701f955e4c03cf37df78b859da9ca35932708957764a9cd8da893c3214c  NovaFetch-Chrome-Extension-1.0.0.zip

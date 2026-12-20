@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { canonicalizeFacebookUrl } from '@novafetch/download-core';
 import {
   classifyMediaUrl,
   deduplicateResources,
@@ -61,14 +62,24 @@ describe('Chrome Extension Media Detector & Policy Guards', () => {
     expect(sc?.kind).toBe('audio');
     expect(sc?.filename).toBe('Flickermood by Forss.m4a');
 
-    // Reject bare Facebook Watch homepage & SoundCloud reserved pages
+    // Reject bare Facebook Watch homepage, /reel/create/, & SoundCloud reserved pages
     expect(detectKnownVideoPage('https://www.facebook.com/watch/', 'Facebook video | Facebook', false)).toBeNull();
     expect(detectKnownVideoPage('https://web.facebook.com/watch/shows/', 'Shows | Facebook', false)).toBeNull();
+    expect(detectKnownVideoPage('https://web.facebook.com/reel/create/', 'Create Reel | Facebook', false)).toBeNull();
+    expect(detectKnownVideoPage('https://web.facebook.com/reels/create/', 'Create Reel | Facebook', false)).toBeNull();
     expect(detectKnownVideoPage('https://web.facebook.com/', '(20+) Facebook', false)).toBeNull();
-    expect(detectKnownVideoPage('https://www.facebook.com/watch/?v=123456', 'Cool Clip', false)?.kind).toBe('video');
-    expect(detectKnownVideoPage('https://web.facebook.com/reel/9876543210/?s=single_unit&__cft__[0]=abc', '(20+) Cool Reel | Facebook', false)?.url).toBe('https://web.facebook.com/reel/9876543210/?s=single_unit');
-    expect(detectKnownVideoPage('https://web.facebook.com/video.php?v=11223344', '(5+) Video | Facebook', false)?.kind).toBe('video');
+    expect(detectKnownVideoPage('https://www.facebook.com/watch/?v=123456', 'Cool Clip', false)?.url).toBe('https://www.facebook.com/watch/?v=123456');
+    expect(detectKnownVideoPage('https://web.facebook.com/reel/9876543210/?s=single_unit&__cft__[0]=abc', '(20+) Cool Reel | Facebook', false)?.url).toBe('https://www.facebook.com/reel/9876543210/');
+    expect(detectKnownVideoPage('https://web.facebook.com/reels/9876543210/?s=tab', '(20+) Viral Reel | Facebook', false)?.url).toBe('https://www.facebook.com/reel/9876543210/');
+    expect(detectKnownVideoPage('https://web.facebook.com/somepage/reel/9876543210/', 'Page Reel', false)?.url).toBe('https://www.facebook.com/reel/9876543210/');
+    expect(detectKnownVideoPage('https://web.facebook.com/watch/9876543210/', 'Watch Video', false)?.url).toBe('https://www.facebook.com/watch/?v=9876543210');
+    expect(detectKnownVideoPage('https://web.facebook.com/videos/9876543210/', 'Root Video', false)?.url).toBe('https://www.facebook.com/watch/?v=9876543210');
+    expect(detectKnownVideoPage('https://web.facebook.com/video.php?v=11223344', '(5+) Video | Facebook', false)?.url).toBe('https://www.facebook.com/watch/?v=11223344');
     expect(detectKnownVideoPage('https://mbasic.facebook.com/somepage/videos/99887766/', 'Page Video', false)?.kind).toBe('video');
+    expect(canonicalizeFacebookUrl('https://web.facebook.com/reels/123456789012345/?s=tab')).toBe('https://www.facebook.com/reel/123456789012345/');
+    expect(canonicalizeFacebookUrl('https://web.facebook.com/watch/123456789012345/')).toBe('https://www.facebook.com/watch/?v=123456789012345');
+    expect(canonicalizeFacebookUrl('https://web.facebook.com/someuser/reels/123456789012345/')).toBe('https://www.facebook.com/reel/123456789012345/');
+    expect(canonicalizeFacebookUrl('https://web.facebook.com/videos/123456789012345/')).toBe('https://www.facebook.com/watch/?v=123456789012345');
     expect(detectKnownVideoPage('https://www.instagram.com/creatorname/reel/C8AbCdEf123/', 'Reel', false)?.kind).toBe('video');
     expect(detectKnownVideoPage('https://old.reddit.com/r/videos/comments/abc123/cool_clip/', 'Cool Clip', false)?.kind).toBe('video');
     expect(detectKnownVideoPage('https://sh.reddit.com/r/videos/s/xyz9876', 'Shared Clip', false)?.kind).toBe('video');

@@ -321,61 +321,121 @@ function bootstrapContentScript(): void {
     return null;
   }
 
-  function extractFacebookCardTarget(media: HTMLMediaElement): ResolvedMediaTarget | null {
-    // Walk up ancestor containers to find the single feed unit / reel / modal card owning this <video>
-    let bestSpecific: { url: string; priority: number } | null = null;
-    let cardRoot: Element | null = null;
+  function findFacebookCardRoot(media: HTMLMediaElement): Element | null {
+    // 1. If <video> sits inside a multi-reel carousel shelf, stay on the individual slide (<= 1 video) if it already holds a video/reel link
     let cur: Element | null = getComposedParent(media);
-    for (let depth = 0; cur && depth < 18; depth++, cur = getComposedParent(cur)) {
+    let highestSingleVideo: Element | null = null;
+    for (let depth = 0; cur && depth < 45; depth++, cur = getComposedParent(cur)) {
+      if (cur === document.body || cur === document.documentElement) break;
       const videoCount = cur.querySelectorAll('video').length;
-      if (videoCount > 2) break; // Reached outer feed list containing multiple unrelated posts
-      if (
-        cur.matches('[role="article"], [role="dialog"], [data-pagelet*="FeedUnit"], [data-pagelet*="Video"], [data-pagelet*="Reel"]')
+      if (videoCount > 1) break;
+      highestSingleVideo = cur;
+      if (cur.matches('[role="dialog"], [role="article"], [data-pagelet*="FeedUnit"], [aria-posinset]')) {
+        return cur;
+      }
+    }
+    if (
+      highestSingleVideo &&
+      highestSingleVideo.querySelector(
+        'a[href*="/reel/"], a[href*="/reels/"], a[href*="/videos/"], a[href*="/watch"], a[href*="/share/"]',
+      )
+    ) {
+      return highestSingleVideo;
+    }
+
+    // 2. Normal Facebook Comet feed posts nest 25-38 <div>s between <video> and [role="article"] / FeedUnit!
+    const directCard = media.closest(
+      '[role="dialog"], [role="article"], [data-pagelet*="FeedUnit"], [aria-posinset]',
+    );
+    if (directCard && directCard.querySelectorAll('video').length <= 3) {
+      return directCard;
+    }
+    return highestSingleVideo ?? directCard;
+  }
+
+  function extractFacebookVideoIdFromAttributes(media: HTMLMediaElement, stopAt: Element | null): string | null {
+    let cur: Element | null = media;
+    for (let depth = 0; cur && depth < 45; depth++, cur = getComposedParent(cur)) {
+      const dataVideoId = cur.getAttribute('data-video-id');
+      if (dataVideoId && /^\d{5,}$/.test(dataVideoId)) return dataVideoId;
+
+      const dataStore = cur.getAttribute('data-store');
+      if (dataStore) {
+        const m = dataStore.match(/"(?:videoID|video_id)"\s*:\s*"?(\d{5,})"?/);
+        if (m?.[1]) return m[1];
+      }
+      const dataFt = cur.getAttribute('data-ft');
+      if (dataFt) {
+        const m = dataFt.match(/"(?:video_id|top_level_post_id|mf_story_key)"\s*:\s*"?(\d{5,})"?/);
+        if (m?.[1]) return m[1];
+      }
+      if (cur === stopAt || cur === document.body) break;
+    }
+    return null;
+  }
+
+  function extractFacebookCardTarget(media: HTMLMediaElement): ResolvedMediaTarget | null {
+    const cardRoot = findFacebookCardRoot(media);
+    if (!cardRoot) return null;
+
+    let bestSpecific: { url: string; priority: number } | null = null;
+    const isInsideNestedComment = (el: Element): boolean => {
+      const closestArticle = el.closest('[role="article"]');
+      return Boolean(closestArticle && closestArticle !== cardRoot && cardRoot.contains(closestArticle));
+    };
+
+    const anchors = cardRoot.querySelectorAll<HTMLAnchorElement>('a[href]');
+    for (const a of anchors) {
+      if (isInsideNestedComment(a)) continue;
+      const rawHref = a.getAttribute('href');
+      if (!rawHref || rawHref === '#' || rawHref.startsWith('javascript:')) continue;
+      let absUrl: string;
+      try {
+        absUrl = new URL(rawHref, window.location.href).toString();
+      } catch {
+        continue;
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(absUrl);
+      } catch {
+        continue;
+      }
+      if (!hostMatchesDomain(parsed.hostname, 'facebook.com') && !hostMatchesDomain(parsed.hostname, 'fb.watch')) {
+        continue;
+      }
+      const p = parsed.pathname;
+      let priority = 0;
+      if (detectKnownVideoPage(absUrl, undefined, false)) {
+        // Prefer direct numeric video/reel URLs (4) over /share/ redirects (3)
+        priority = /^\/share\//i.test(p) ? 3 : 4;
+      } else if (
+        /\/posts\/[^/]+/i.test(p) ||
+        /\/permalink\/\d+/i.test(p) ||
+        /\/groups\/[^/]+\/(?:permalink|posts)\/[^/]+/i.test(p) ||
+        (p === '/permalink.php' && parsed.searchParams.has('story_fbid')) ||
+        (p === '/story.php' && parsed.searchParams.has('story_fbid')) ||
+        parsed.searchParams.has('multi_permalinks')
       ) {
-        cardRoot = cur;
+        priority = 2; // Post permalink containing the video
       }
+      if (priority > 0 && (!bestSpecific || priority > bestSpecific.priority)) {
+        bestSpecific = { url: normalizeVideoPageUrl(absUrl), priority };
+      }
+    }
 
-      const anchors = cur.querySelectorAll<HTMLAnchorElement>('a[href]');
-      for (const a of anchors) {
-        const rawHref = a.getAttribute('href');
-        if (!rawHref || rawHref === '#' || rawHref.startsWith('javascript:')) continue;
-        let absUrl: string;
-        try {
-          absUrl = new URL(rawHref, window.location.href).toString();
-        } catch {
-          continue;
-        }
-        const parsed = new URL(absUrl);
-        if (!hostMatchesDomain(parsed.hostname, 'facebook.com') && !hostMatchesDomain(parsed.hostname, 'fb.watch')) {
-          continue;
-        }
-        const p = parsed.pathname;
-        let priority = 0;
-        if (detectKnownVideoPage(absUrl, undefined, false)) {
-          priority = 3; // Direct /reel/, /videos/, /watch/?v=, /video.php?v=, /share/v/, fb.watch
-        } else if (
-          /\/posts\/[^/]+/i.test(p) ||
-          /\/permalink\/\d+/i.test(p) ||
-          (p === '/permalink.php' && parsed.searchParams.has('story_fbid')) ||
-          (p === '/story.php' && parsed.searchParams.has('story_fbid'))
-        ) {
-          priority = 2; // Post permalink containing the video
-        }
-        if (priority > 0 && (!bestSpecific || priority > bestSpecific.priority)) {
-          bestSpecific = { url: normalizeVideoPageUrl(absUrl), priority };
-        }
+    if (!bestSpecific) {
+      const attrVideoId = extractFacebookVideoIdFromAttributes(media, cardRoot);
+      if (attrVideoId) {
+        bestSpecific = {
+          url: `https://www.facebook.com/watch/?v=${attrVideoId}`,
+          priority: 4,
+        };
       }
-
-      if (bestSpecific && bestSpecific.priority >= 3) {
-        if (!cardRoot) cardRoot = cur;
-        break;
-      }
-      if (cardRoot && bestSpecific) break;
     }
 
     if (!bestSpecific) return null;
-    const scope = cardRoot ?? media.parentElement;
-    const msgEl = scope?.querySelector<HTMLElement>(
+    const msgEl = cardRoot.querySelector<HTMLElement>(
       '[data-ad-preview="message"], [data-ad-comet-preview="message"], h2, h3, h4, strong',
     );
     const title = cleanCardTitle(msgEl?.textContent, 'Facebook Video');
@@ -384,6 +444,64 @@ function bootstrapContentScript(): void {
       filename: sanitizePageTitleFilename(title, 'mp4'),
       title,
     };
+  }
+
+  /**
+   * Facebook Comet lazily populates Home Feed post timestamp links (`<a href="#">`) only when hovered.
+   * Invoked ONLY when the user explicitly clicks our floating button and static DOM scanning found no permalink.
+   */
+  async function hydrateFacebookCardTarget(media: HTMLMediaElement): Promise<ResolvedMediaTarget | null> {
+    if (!hostMatchesDomain(window.location.hostname, 'facebook.com')) return null;
+    const cardRoot = findFacebookCardRoot(media);
+    if (!cardRoot) return null;
+
+    const SKIP_LABEL_RE = /^(like|comment|share|send|follow|see more|see less|hide|close|mute|unmute|play|pause|more|reactions?)$/i;
+    const candidates: HTMLAnchorElement[] = [];
+    for (const a of cardRoot.querySelectorAll<HTMLAnchorElement>('a[href="#"], a[href=""], a[role="link"]')) {
+      const closestArticle = a.closest('[role="article"]');
+      if (closestArticle && closestArticle !== cardRoot && cardRoot.contains(closestArticle)) continue;
+      const rawHref = (a.getAttribute('href') || '').trim();
+      if (rawHref && rawHref !== '#' && !rawHref.endsWith('#')) continue;
+      // Skip author profile hovercard triggers and action buttons
+      if (a.hasAttribute('aria-haspopup')) continue;
+      const text = (a.textContent || '').replace(/\s+/g, ' ').trim();
+      const aria = (a.getAttribute('aria-label') || '').trim();
+      const label = text || aria;
+      if (label && SKIP_LABEL_RE.test(label)) continue;
+      if (text.length > 40) continue;
+      candidates.push(a);
+      if (candidates.length >= 8) break;
+    }
+
+    if (candidates.length === 0) return null;
+
+    for (const a of candidates) {
+      try {
+        a.dispatchEvent(new PointerEvent('pointerenter', { bubbles: false, cancelable: true }));
+        a.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, cancelable: true }));
+        a.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: true }));
+        a.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true }));
+        a.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
+        a.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      } catch {}
+    }
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    const resolved = extractFacebookCardTarget(media);
+
+    for (const a of candidates) {
+      try {
+        a.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, cancelable: true }));
+        a.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false, cancelable: true }));
+        a.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, cancelable: true }));
+        a.dispatchEvent(new PointerEvent('pointerleave', { bubbles: false, cancelable: true }));
+        a.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
+        a.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      } catch {}
+    }
+
+    return resolved;
   }
 
   function extractInstagramCardTarget(media: HTMLMediaElement): ResolvedMediaTarget | null {
@@ -1385,10 +1503,19 @@ function bootstrapContentScript(): void {
     positionOverlay(entry);
 
     const liveTarget = entry.mediaEl.isConnected ? getBestDownloadTargetForElement(entry.mediaEl) : null;
-    const target =
+    let target =
       liveTarget && !(entry.previewHostEl && !extractYouTubeVideoId(liveTarget.url) && entry.lastTarget)
         ? liveTarget
         : (entry.lastTarget ?? getBestDownloadTargetForElement(entry.mediaEl));
+
+    // On Facebook Home Feed, post timestamp links often stay href="#" until hovered; hydrate on click
+    if ((target.unresolvedReason || !target.url) && entry.mediaEl.isConnected) {
+      const hydrated = await hydrateFacebookCardTarget(entry.mediaEl);
+      if (tornDown || !entry.menuOpen) return;
+      if (hydrated) {
+        target = hydrated;
+      }
+    }
     entry.lastTarget = target;
 
     if (target.unresolvedReason || !target.url) {
