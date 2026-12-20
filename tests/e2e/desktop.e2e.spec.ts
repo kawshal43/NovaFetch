@@ -247,4 +247,194 @@ test.describe('NovaFetch Desktop Electron E2E & Visual QA', () => {
     await page.screenshot({ path: path.join(SCREENSHOTS_DIR, '11-extension-popup.png') });
     await app.close();
   });
+
+  test('positions Chrome extension floating button accurately on Reels and scrolled players under hostile CSS', async () => {
+    const { app } = await launchApp(path.join(workDir, 'floating-btn-verify'), downloadDir);
+    try {
+      const contentScriptJs = fs.readFileSync(
+        path.join(REPO_ROOT, 'release', 'chrome-extension-unpacked', 'content-script.js'),
+        'utf8',
+      );
+      // Open a clean isolated BrowserWindow (separate from NovaFetch's CSP-hardened renderer) to simulate a live website
+      const winPromise = app.waitForEvent('window');
+      await app.evaluate(({ BrowserWindow }) => {
+        const w = new BrowserWindow({ width: 1280, height: 800, show: false });
+        void w.loadURL('about:blank');
+      });
+      const page = await winPromise;
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.setContent(`<!doctype html>
+        <html>
+          <head>
+            <style>
+              * { box-sizing: border-box; }
+              body { margin: 0; height: 2600px; background: #0b0b0c; font-family: cursive; font-size: 36px; color: red; }
+              div { position: static !important; padding: 24px; }
+              .reels-modal {
+                position: fixed !important;
+                inset: 56px 0 0 0;
+                padding: 0 !important;
+                display: flex;
+                justify-content: center;
+                align-items: center;
+                background: #000;
+              }
+              #reel-video {
+                width: 360px;
+                height: 640px;
+                background: #1e293b;
+                display: block;
+              }
+              #hidden-preloaded-video {
+                width: 360px;
+                height: 640px;
+                display: none;
+              }
+            </style>
+          </head>
+          <body>
+            <div class="reels-modal">
+              <video id="reel-video" src="https://example.com/reel.mp4"></video>
+              <video id="hidden-preloaded-video" src="https://example.com/next-reel.mp4"></video>
+            </div>
+          </body>
+        </html>`);
+
+      // Stub minimal chrome.* APIs required by content-script.js
+      await page.evaluate(() => {
+        (window as unknown as Record<string, unknown>).chrome = {
+          runtime: {
+            id: 'fihfdnnodmambpgbhjcnhljleejcddha',
+            sendMessage: async (msg: { type?: string }) => {
+              if (msg?.type === 'GET_SETTINGS') {
+                return { ok: true, settings: { floatingButtonEnabled: true, excludedSites: [] } };
+              }
+              return { ok: true };
+            },
+            onMessage: { addListener: () => {} },
+          },
+          storage: {
+            onChanged: { addListener: () => {}, removeListener: () => {} },
+          },
+        };
+      });
+
+      await page.addScriptTag({ content: contentScriptJs });
+      await page.waitForTimeout(450);
+
+      const metrics = await page.evaluate(() => {
+        const videoRect = document.getElementById('reel-video')!.getBoundingClientRect();
+        const overlays = Array.from(document.querySelectorAll<HTMLElement>('[data-novafetch-overlay="true"]')).map((el) => {
+          const cs = window.getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          return {
+            tagName: el.tagName.toLowerCase(),
+            position: cs.position,
+            display: cs.display,
+            zIndex: cs.zIndex,
+            top: r.top,
+            left: r.left,
+            right: r.right,
+            bottom: r.bottom,
+            width: r.width,
+            height: r.height,
+          };
+        });
+        return {
+          videoRect: {
+            top: videoRect.top,
+            left: videoRect.left,
+            right: videoRect.right,
+            bottom: videoRect.bottom,
+            width: videoRect.width,
+            height: videoRect.height,
+          },
+          overlays,
+        };
+      });
+
+      // Exactly 2 overlay hosts created (one per <video>), ONLY 1 visible (hidden preloaded video stays display:none!)
+      expect(metrics.overlays).toHaveLength(2);
+      const visible = metrics.overlays.filter((o) => o.display !== 'none');
+      const hidden = metrics.overlays.filter((o) => o.display === 'none');
+      expect(visible).toHaveLength(1);
+      expect(hidden).toHaveLength(1);
+
+      const pill = visible[0]!;
+      expect(pill.tagName).toBe('novafetch-overlay');
+      expect(pill.position).toBe('fixed');
+      expect(Number(pill.zIndex)).toBeGreaterThanOrEqual(2147483640);
+      expect(pill.width).toBeGreaterThan(80);
+      expect(pill.height).toBeGreaterThan(20);
+      // Must sit in the top-right corner of the vertical Reel video, NOT bottom-left of viewport!
+      expect(Math.abs(pill.top - (metrics.videoRect.top + 10))).toBeLessThanOrEqual(4);
+      expect(pill.left).toBeGreaterThan(metrics.videoRect.left + 120);
+      expect(pill.right).toBeLessThanOrEqual(metrics.videoRect.right + 2);
+      expect(pill.bottom).toBeLessThan(metrics.videoRect.top + 80);
+
+      // Also verify scrolled landscape player in a fresh isolated window tracks the video smoothly on scroll
+      const win2Promise = app.waitForEvent('window');
+      await app.evaluate(({ BrowserWindow }) => {
+        const w = new BrowserWindow({ width: 1280, height: 800, show: false });
+        void w.loadURL('about:blank');
+      });
+      const page2 = await win2Promise;
+      await page2.setViewportSize({ width: 1280, height: 800 });
+      await page2.setContent(`<!doctype html>
+        <html>
+          <head>
+            <style>
+              body { margin: 0; height: 3000px; background: #111; }
+              #scrolled-video { margin: 900px 0 0 180px; width: 640px; height: 360px; display: block; background: #222; }
+            </style>
+          </head>
+          <body>
+            <video id="scrolled-video" src="https://example.com/clip.mp4"></video>
+          </body>
+        </html>`);
+      await page2.evaluate(() => {
+        (window as unknown as Record<string, unknown>).chrome = {
+          runtime: {
+            id: 'fihfdnnodmambpgbhjcnhljleejcddha',
+            sendMessage: async (msg: { type?: string }) => {
+              if (msg?.type === 'GET_SETTINGS') {
+                return { ok: true, settings: { floatingButtonEnabled: true, excludedSites: [] } };
+              }
+              return { ok: true };
+            },
+            onMessage: { addListener: () => {} },
+          },
+          storage: {
+            onChanged: { addListener: () => {}, removeListener: () => {} },
+          },
+        };
+      });
+      await page2.addScriptTag({ content: contentScriptJs });
+      await page2.waitForTimeout(150);
+      await page2.evaluate(() => window.scrollTo(0, 800));
+      await page2.waitForTimeout(250);
+
+      const scrolledMetrics = await page2.evaluate(() => {
+        const videoRect = document.getElementById('scrolled-video')!.getBoundingClientRect();
+        const overlay = document.querySelector<HTMLElement>('[data-novafetch-overlay="true"]')!;
+        const cs = window.getComputedStyle(overlay);
+        const r = overlay.getBoundingClientRect();
+        return {
+          videoTop: videoRect.top,
+          videoRight: videoRect.right,
+          display: cs.display,
+          position: cs.position,
+          top: r.top,
+          right: r.right,
+        };
+      });
+      expect(scrolledMetrics.display).toBe('block');
+      expect(scrolledMetrics.position).toBe('fixed');
+      expect(Math.abs(scrolledMetrics.top - (scrolledMetrics.videoTop + 10))).toBeLessThanOrEqual(4);
+      expect(scrolledMetrics.right).toBeLessThanOrEqual(scrolledMetrics.videoRight + 2);
+      expect(scrolledMetrics.right).toBeGreaterThan(scrolledMetrics.videoRight - 30);
+    } finally {
+      await app.close().catch(() => {});
+    }
+  });
 });

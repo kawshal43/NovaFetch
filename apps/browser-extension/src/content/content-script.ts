@@ -63,7 +63,7 @@ interface ResolvedMediaTarget {
 
 interface OverlayEntry {
   mediaEl: HTMLMediaElement;
-  hostEl: HTMLDivElement;
+  hostEl: HTMLElement;
   shadow: ShadowRoot;
   menuEl: HTMLDivElement;
   dlBtn: HTMLButtonElement;
@@ -105,6 +105,7 @@ function bootstrapContentScript(): void {
   let scrollTrackUntil = 0;
   let scanTimer: ReturnType<typeof setTimeout> | null = null;
   let initialRescanTimer: ReturnType<typeof setTimeout> | null = null;
+  let driftTimer: ReturnType<typeof setInterval> | null = null;
   let perfEntryCursor = 0;
   const stripHash = (href: string): string => {
     const idx = href.indexOf('#');
@@ -150,6 +151,10 @@ function bootstrapContentScript(): void {
     if (initialRescanTimer) {
       clearTimeout(initialRescanTimer);
       initialRescanTimer = null;
+    }
+    if (driftTimer) {
+      clearInterval(driftTimer);
+      driftTimer = null;
     }
     if (scrollTrackRaf) {
       cancelAnimationFrame(scrollTrackRaf);
@@ -719,6 +724,24 @@ function bootstrapContentScript(): void {
   function getBestDownloadTargetForElement(media: HTMLMediaElement): ResolvedMediaTarget {
     const pageUrl = window.location.href;
     const knownPage = detectKnownVideoPage(pageUrl, document.title, STORE_COMPLIANT);
+    const host = window.location.hostname.toLowerCase();
+
+    // On a dedicated Facebook/Instagram/TikTok/Reddit single-video or Reel page, prefer the canonical page URL
+    // so neighboring preloaded reels or unrelated links in the container never hijack the active reel.
+    if (
+      knownPage &&
+      (hostMatchesDomain(host, 'facebook.com') ||
+        hostMatchesDomain(host, 'fb.watch') ||
+        hostMatchesDomain(host, 'instagram.com') ||
+        hostMatchesDomain(host, 'tiktok.com') ||
+        hostMatchesDomain(host, 'reddit.com'))
+    ) {
+      return {
+        url: knownPage.url,
+        filename: knownPage.filename,
+        title: document.title || knownPage.filename,
+      };
+    }
 
     // 1. Check per-card / preview / quoted-tweet / feed-post permalink FIRST
     const cardTarget = extractSocialFeedCardTarget(media);
@@ -906,6 +929,7 @@ function bootstrapContentScript(): void {
     let bottom = Math.min(window.innerHeight, rect.bottom);
 
     let cur: Node | null = el.parentNode;
+    let passedFixed = window.getComputedStyle(el).position === 'fixed';
     while (cur && cur !== document) {
       if (cur instanceof ShadowRoot) {
         cur = cur.host;
@@ -918,6 +942,18 @@ function bootstrapContentScript(): void {
           continue;
         }
         const style = window.getComputedStyle(cur);
+        // A position:fixed modal/Reels overlay is only clipped by ancestors that establish a new containing block (transform/filter/perspective)
+        if (passedFixed) {
+          const createsContainingBlock =
+            style.transform !== 'none' ||
+            style.filter !== 'none' ||
+            style.perspective !== 'none' ||
+            style.backdropFilter !== 'none';
+          if (!createsContainingBlock) {
+            cur = cur.parentNode;
+            continue;
+          }
+        }
         const ox = style.overflowX;
         const oy = style.overflowY;
         const clipsX = ox === 'hidden' || ox === 'clip' || ox === 'auto' || ox === 'scroll';
@@ -933,6 +969,9 @@ function bootstrapContentScript(): void {
             top = Math.max(top, ar.top);
             bottom = Math.min(bottom, ar.bottom);
           }
+        }
+        if (style.position === 'fixed') {
+          passedFixed = true;
         }
       }
       cur = cur.parentNode;
@@ -996,7 +1035,8 @@ function bootstrapContentScript(): void {
   function shouldShowOverlayForMedia(entry: OverlayEntry, rect: DOMRect): boolean {
     if (entry.menuOpen || entry.pillHovered) return true;
     if (hoveredMedia === entry.mediaEl) return true;
-    const isHero = rect.width >= 380 && rect.height >= 200;
+    // Support both landscape hero players (>=360x200) and portrait Reels/Shorts/TikTok players (>=240x380)
+    const isHero = (rect.width >= 360 && rect.height >= 200) || (rect.width >= 240 && rect.height >= 380);
     const isPlaying = !entry.mediaEl.paused && !entry.mediaEl.ended && entry.mediaEl.readyState >= 2;
     return isHero || isPlaying;
   }
@@ -1091,32 +1131,54 @@ function bootstrapContentScript(): void {
     return placement;
   }
 
+  function applyHostBaseStyles(hostEl: HTMLElement, position: 'fixed' | 'absolute', display: 'none' | 'block'): void {
+    const s = hostEl.style;
+    s.setProperty('position', position, 'important');
+    s.setProperty('display', display, 'important');
+    s.setProperty('z-index', '2147483640', 'important');
+    s.setProperty('pointer-events', 'auto', 'important');
+    s.setProperty('margin', '0', 'important');
+    s.setProperty('padding', '0', 'important');
+    s.setProperty('border', '0', 'important');
+    s.setProperty('background', 'transparent', 'important');
+    s.setProperty('width', 'auto', 'important');
+    s.setProperty('height', 'auto', 'important');
+    s.setProperty('min-width', '0', 'important');
+    s.setProperty('min-height', '0', 'important');
+    s.setProperty('max-width', 'none', 'important');
+    s.setProperty('max-height', 'none', 'important');
+    s.setProperty('box-sizing', 'border-box', 'important');
+    s.setProperty('transform', 'none', 'important');
+    s.setProperty('opacity', '1', 'important');
+    s.setProperty('visibility', 'visible', 'important');
+    s.setProperty('bottom', 'auto', 'important');
+  }
+
   function applyOverlayPlacement(entry: OverlayEntry, placement: { top: number; left: number } | null): void {
     if (!placement) {
       if (entry.menuOpen) closeMenu(entry);
-      entry.hostEl.style.display = 'none';
+      entry.hostEl.style.setProperty('display', 'none', 'important');
       return;
     }
 
     const pillHeight = 32;
-    entry.hostEl.style.display = 'block';
     if (entry.previewHostEl && !entry.menuOpen) {
       // Mount inside previewHostEl while closed so hover never breaks preview, and reparent to body when menu opens so overflow:hidden never clips the menu
       if (entry.hostEl.parentElement !== entry.previewHostEl && entry.previewHostEl.isConnected) {
-        entry.hostEl.style.position = 'absolute';
         entry.previewHostEl.appendChild(entry.hostEl);
       }
-      entry.hostEl.style.top = '10px';
-      entry.hostEl.style.right = '10px';
-      entry.hostEl.style.left = 'auto';
+      applyHostBaseStyles(entry.hostEl, 'absolute', 'block');
+      entry.hostEl.style.setProperty('top', '10px', 'important');
+      entry.hostEl.style.setProperty('right', '10px', 'important');
+      entry.hostEl.style.setProperty('left', 'auto', 'important');
     } else {
       if (entry.previewHostEl && entry.menuOpen && document.body && entry.hostEl.parentElement !== document.body) {
-        entry.hostEl.style.position = 'fixed';
         document.body.appendChild(entry.hostEl);
       }
-      entry.hostEl.style.top = `${placement.top}px`;
-      entry.hostEl.style.left = `${placement.left}px`;
-      entry.hostEl.style.right = 'auto';
+      applyHostBaseStyles(entry.hostEl, 'fixed', 'block');
+      entry.hostEl.style.setProperty('top', `${placement.top}px`, 'important');
+      entry.hostEl.style.setProperty('left', `${placement.left}px`, 'important');
+      entry.hostEl.style.setProperty('right', 'auto', 'important');
     }
 
     if (entry.menuOpen) {
@@ -1185,6 +1247,7 @@ function bootstrapContentScript(): void {
       return;
     }
     scrollTrackUntil = performance.now() + durationMs;
+    repositionAllNow();
     if (scrollTrackRaf) return;
     const tick = () => {
       if (!isContextValid()) {
@@ -1385,27 +1448,27 @@ function bootstrapContentScript(): void {
       ? media.closest<HTMLElement>('ytd-video-preview')
       : null);
 
-    const hostEl = document.createElement('div');
+    // Use a custom tag name so host page `div { ... }` rules never match, and apply !important inline layout styles
+    const hostEl = document.createElement('novafetch-overlay');
     hostEl.setAttribute('data-novafetch-overlay', 'true');
-    hostEl.style.position = previewHostEl ? 'absolute' : 'fixed';
-    hostEl.style.zIndex = '2147483640';
-    hostEl.style.pointerEvents = 'auto';
-    hostEl.style.display = 'none';
+    applyHostBaseStyles(hostEl, previewHostEl ? 'absolute' : 'fixed', 'none');
 
     const shadow = hostEl.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');
     style.textContent = `
-      :host {
-        all: initial !important;
-        font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif !important;
-      }
       .nf-wrap {
+        all: initial;
+        display: block;
         position: relative;
         font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
         line-height: 1.3;
         letter-spacing: normal;
         text-transform: none;
+        text-align: left;
+        direction: ltr;
         font-size: 12px;
+        color: #ffffff;
+        box-sizing: border-box;
       }
       .nf-pill {
         display: inline-flex;
@@ -1818,6 +1881,12 @@ function bootstrapContentScript(): void {
 
     addTrackedListener(document, 'scroll', () => startScrollLockstep(400), { capture: true, passive: true });
     addTrackedListener(document, 'wheel', () => startScrollLockstep(450), { capture: true, passive: true });
+    addTrackedListener(document, 'transitionend', () => {
+      if (!siteExcluded && overlays.size > 0) repositionAllNow();
+    }, { capture: true, passive: true });
+    addTrackedListener(document, 'click', () => {
+      if (!siteExcluded && overlays.size > 0) startScrollLockstep(550);
+    }, { capture: true, passive: true });
     addTrackedListener(window, 'resize', () => startScrollLockstep(250), { passive: true });
     addTrackedListener(window, 'yt-navigate-finish', () => scheduleScan(350));
     addTrackedListener(window, 'popstate', () => scheduleScan(300));
@@ -1826,6 +1895,20 @@ function bootstrapContentScript(): void {
       scheduleScan(150);
     });
     addTrackedListener(window, 'pagehide', () => teardown());
+
+    // Lightweight drift guard catches SPA CSS transforms/navigation (e.g., Facebook Reels next/prev animations) without polling when idle
+    driftTimer = setInterval(() => {
+      if (!isContextValid()) {
+        teardown();
+        return;
+      }
+      if (document.hidden || siteExcluded) return;
+      if (stripHash(window.location.href) !== lastKnownUrlNoHash) {
+        scanAndSync();
+      } else if (overlays.size > 0) {
+        repositionAllNow();
+      }
+    }, 900);
 
     // Live-react if user toggles Floating button or Site exclusion in the extension popup
     try {
