@@ -16,11 +16,19 @@ try {
     Pop-Location
 }
 
+$DesktopPkg = Get-Content (Join-Path $DesktopDir "package.json") -Raw | ConvertFrom-Json
+$Version = $DesktopPkg.version
 $OutDir = Join-Path $DesktopDir "release-out"
-foreach ($name in @("NovaFetch-Setup-1.0.0-x64.exe", "NovaFetch-Portable-1.0.0-x64.exe")) {
+$Copied = 0
+foreach ($name in @("NovaFetch-Setup-$Version-x64.exe", "NovaFetch-Portable-$Version-x64.exe")) {
     $src = Join-Path $OutDir $name
     if (Test-Path $src) {
         Copy-Item -Path $src -Destination (Join-Path $ReleaseDir $name) -Force
         Write-Output "Copied release artifact: release\$name"
+        $Copied++
     }
+}
+if ($Copied -eq 0) {
+    Write-Error "No expected Windows release artifacts found in $OutDir for version $Version"
+    exit 1
 }

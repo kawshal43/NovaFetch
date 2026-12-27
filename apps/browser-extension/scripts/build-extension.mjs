@@ -13,10 +13,12 @@ import esbuild from 'esbuild';
 
 const extRoot = path.resolve(import.meta.dirname, '..');
 const repoRoot = path.resolve(extRoot, '..', '..');
+const extPkg = JSON.parse(fs.readFileSync(path.join(extRoot, 'package.json'), 'utf8'));
+const extVersion = extPkg.version || '1.1.0';
 const releaseDir = path.join(repoRoot, 'release');
 const unpackedDevDir = path.join(releaseDir, 'chrome-extension-unpacked');
 const storeStagingDir = path.join(extRoot, 'dist', 'store-staging');
-const storeZipPath = path.join(releaseDir, 'NovaFetch-Chrome-Extension-1.0.0.zip');
+const storeZipPath = path.join(releaseDir, `NovaFetch-Chrome-Extension-${extVersion}.zip`);
 const keyFilePath = path.join(extRoot, 'dev-public-key.json');
 
 fs.mkdirSync(releaseDir, { recursive: true });
@@ -57,7 +59,7 @@ function createManifest(opts) {
     manifest_version: 3,
     name: 'NovaFetch Download Manager Companion',
     short_name: 'NovaFetch',
-    version: '1.0.0',
+    version: extVersion,
     description: 'Connects Chrome to the NovaFetch desktop download manager for media detection and safe download handover.',
     icons: {
       16: 'icons/icon-16.png',

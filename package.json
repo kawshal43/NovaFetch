@@ -1,6 +1,6 @@
 {
   "name": "novafetch-monorepo",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "NovaFetch Universal Download Manager and Media Studio (Windows & macOS)",
   "license": "MIT",

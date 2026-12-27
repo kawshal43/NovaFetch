@@ -29,7 +29,7 @@ const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 #[cfg(windows)]
 const ERROR_PIPE_BUSY: i32 = 231;
 
-const HOST_VERSION: &str = "novafetch-native-host 1.0.0";
+const HOST_VERSION: &str = concat!("novafetch-native-host ", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Deserialize)]
 struct HostManifest {
