@@ -62,7 +62,7 @@ jobs:
     if: >
       github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos'))
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -182,13 +182,17 @@ jobs:
             release/NovaFetch-Chrome-Extension-*.zip
 
   publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >
+      always() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      (needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
     needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all build artifacts
+      - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: NovaFetch-*
           path: dist-artifacts
           merge-multiple: true
 
