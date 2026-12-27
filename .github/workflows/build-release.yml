@@ -15,6 +15,7 @@ on:
   push:
     tags:
       - "v*.*.*"
+      - "mac-v*.*.*"
   pull_request:
     branches:
       - main
@@ -62,19 +63,7 @@ jobs:
     if: >
       github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos'))
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-            rust_target: aarch64-apple-darwin
-            engine_target: mac-arm64
-          - arch: x64
-            runner: macos-15
-            rust_target: x86_64-apple-darwin
-            engine_target: mac-x64
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -85,19 +74,23 @@ jobs:
           node-version: "24"
           cache: "npm"
 
-      - name: Ensure Rust target (${{ matrix.rust_target }})
-        run: rustup target add ${{ matrix.rust_target }}
+      - name: Ensure Rust macOS targets (arm64 + x64)
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Provision static macOS engines (${{ matrix.engine_target }})
+      - name: Provision static macOS engines (arm64 + x64)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/fetch-engines.mjs --target ${{ matrix.engine_target }}
+        run: |
+          node scripts/fetch-engines.mjs --target mac-arm64
+          node scripts/fetch-engines.mjs --target mac-x64
 
-      - name: Build macOS Rust Native Messaging Host (${{ matrix.arch }})
-        run: bash scripts/build-native-host.sh --arch ${{ matrix.arch }}
+      - name: Build macOS Rust Native Messaging Host (arm64 + x64)
+        run: |
+          bash scripts/build-native-host.sh --arch arm64
+          bash scripts/build-native-host.sh --arch x64
 
       - name: Run Rust Native Host tests
         run: cargo test --manifest-path apps/native-host/Cargo.toml
@@ -113,27 +106,31 @@ jobs:
           npm run lint
           npm run test:unit
 
-      - name: Package macOS DMG and ZIP (${{ matrix.arch }})
+      - name: Package macOS DMG and ZIP (arm64 + x64)
         env:
           CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: bash scripts/package-mac.sh --arch ${{ matrix.arch }}
+        run: |
+          bash scripts/package-mac.sh --arch arm64
+          bash scripts/package-mac.sh --arch x64
 
-      - name: Upload macOS ${{ matrix.arch }} artifacts
+      - name: Upload macOS arm64 & x64 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: NovaFetch-macOS-${{ matrix.arch }}
+          name: NovaFetch-macOS
           if-no-files-found: error
           path: |
-            release/NovaFetch-*-mac-${{ matrix.arch }}.dmg
-            release/NovaFetch-*-mac-${{ matrix.arch }}.zip
+            release/NovaFetch-*-mac-arm64.dmg
+            release/NovaFetch-*-mac-arm64.zip
+            release/NovaFetch-*-mac-x64.dmg
+            release/NovaFetch-*-mac-x64.zip
 
   build-windows:
     if: >
-      github.event_name == 'push' ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'windows'))
     runs-on: windows-latest
     steps:
@@ -186,27 +183,44 @@ jobs:
             release/NovaFetch-Chrome-Extension-*.zip
 
   publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >
+      always() &&
+      (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/mac-v')) &&
+      (needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
     needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all build artifacts
+      - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: NovaFetch-*
           path: dist-artifacts
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums
-        working-directory: dist-artifacts
+      - name: Generate and merge SHA-256 checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ls -lh
-          sha256sum * > SHA256SUMS.txt
+          RAW_TAG="${GITHUB_REF_NAME}"
+          TAG="${RAW_TAG#mac-}"
+          mkdir -p existing-meta
+          if gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" -p "SHA256SUMS.txt" -D existing-meta >/dev/null 2>&1; then
+            echo "Merging with existing SHA256SUMS.txt from ${TAG}"
+          fi
+          (cd dist-artifacts && ls -lh && sha256sum * > ../new-sums.txt)
+          if [[ -f existing-meta/SHA256SUMS.txt ]]; then
+            cat existing-meta/SHA256SUMS.txt new-sums.txt | awk '{ a[$2]=$0 } END { for (k in a) print a[k] }' | sort -k2 > dist-artifacts/SHA256SUMS.txt
+          else
+            cp new-sums.txt dist-artifacts/SHA256SUMS.txt
+          fi
+          cat dist-artifacts/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          RAW_TAG="${GITHUB_REF_NAME}"
+          TAG="${RAW_TAG#mac-}"
           VER="${TAG#v}"
           cat <<EOF > release-notes.md
           ## NovaFetch ${TAG} Downloads
