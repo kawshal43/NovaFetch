@@ -1,15 +1,15 @@
 export const APP_BRANDING = {
   name: 'NovaFetch',
   displayName: 'NovaFetch Download Manager',
-  shortDescription: 'Universal Windows Download Manager & Media Studio',
+  shortDescription: 'Universal Download Manager & Media Studio',
   appId: 'com.novafetch.desktop',
   nativeHostName: 'com.novafetch.native_host',
   pipePrefix: 'novafetch-ipc',
-  version: '1.0.0',
-  releaseChannel: 'rc.1',
+  version: '1.1.0',
+  releaseChannel: 'stable',
   publisher: 'NovaFetch Project',
   license: 'MIT',
-  homepageUrl: 'https://github.com/novafetch/novafetch',
+  homepageUrl: 'https://github.com/kawshal43/NovaFetch',
   protocolVersion: 1,
   /**
    * Stable Chrome extension ID derived from our deterministic dev RSA public key

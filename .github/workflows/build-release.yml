@@ -207,20 +207,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          cat <<'EOF' > release-notes.md
-          ## NovaFetch Downloads
+          VER="${TAG#v}"
+          cat <<EOF > release-notes.md
+          ## NovaFetch ${TAG} Downloads
 
           | Platform | Recommended Download |
           | --- | --- |
-          | **Windows 10/11 (64-bit)** | `NovaFetch-Setup-1.0.0-x64.exe` (Installer) or `NovaFetch-Portable-1.0.0-x64.exe` (Portable) |
-          | **macOS Apple Silicon (M1/M2/M3/M4)** | `NovaFetch-1.0.0-mac-arm64.dmg` (or `.zip`) |
-          | **macOS Intel (x64)** | `NovaFetch-1.0.0-mac-x64.dmg` (or `.zip`) |
-          | **Chrome Extension (Optional standalone ZIP)** | `NovaFetch-Chrome-Extension-1.0.0.zip` *(also bundled inside the desktop app's **Add to Chrome** tab)* |
+          | **Windows 10/11 (64-bit)** | \`NovaFetch-Setup-${VER}-x64.exe\` (Installer) or \`NovaFetch-Portable-${VER}-x64.exe\` (Portable) |
+          | **macOS Apple Silicon (M1/M2/M3/M4)** | \`NovaFetch-${VER}-mac-arm64.dmg\` (or \`.zip\`) |
+          | **macOS Intel (x64)** | \`NovaFetch-${VER}-mac-x64.dmg\` (or \`.zip\`) |
+          | **Chrome Extension (Optional standalone ZIP)** | \`NovaFetch-Chrome-Extension-${VER}.zip\` *(also bundled inside the desktop app's **Add to Chrome** tab)* |
+
+          ### What's New in ${TAG}
+          - **Universal NLE-Ready Video Output:** Standardizes downloaded videos to **H.264 (AVC / \`avc1\`) · AAC · \`.mp4\` · YUV 4:2:0 · 8-bit · Original frame rate** (zero re-encoding when native H.264 + AAC exists; automatic GPU/CPU standardization for 2K/4K VP9/AV1/10-bit/Opus).
+          - **Smart Prefetch & Faster Analysis:** LRU analysis cache, Smart Prefetch on hover/focus, faster non-YouTube \`yt-dlp\` resolution, and bitrate-based file size estimates.
+          - **Facebook & Floating Overlay Fixes:** Canonicalized Facebook \`/reels/\`, \`/watch/\`, and \`/videos/\` URLs, deep Comet feed card hydration, and fixed floating \`NovaFetch MP4 ▾\` button placement across sites.
+          - **Windows Taskbar Icon & Full 4-Batch Audit:** Spec-compliant BMP+PNG Windows ICO + explicit taskbar AppDetails, plus reliability hardening across extension, download/media cores, Electron, and Rust native host.
+          - **External On-Demand Downloader Mode:** Leaves Chrome's built-in downloader intact by default unless auto-catch is explicitly toggled on.
 
           ### Notes
-          - NovaFetch runs as an **external on-demand downloader** alongside Chrome (floating video quality menu, right-click menu, extension popup, and paste-to-queue) without replacing Chrome's built-in downloader.
           - On **macOS**, since this build is not Apple-notarized yet, right-click **NovaFetch.app → Open** on first launch (or allow it in **System Settings → Privacy & Security**).
-          - Verify integrity with `SHA256SUMS.txt`.
+          - Verify integrity with \`SHA256SUMS.txt\`.
           EOF
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist-artifacts/* --repo "${GITHUB_REPOSITORY}" --clobber
